@@ -51,6 +51,7 @@ app.innerHTML = `
     <div class="controls-row">
       <button type="button" id="btn-camera" class="btn btn-primary">カメラ開始</button>
       <button type="button" id="btn-torch" class="btn hidden">ライト</button>
+      <button type="button" id="btn-zoom" class="btn hidden">1x</button>
       <label class="btn" for="scan-file-input">画像から読み取る</label>
       <input id="scan-file-input" class="sr-only-input" type="file" accept="image/*" />
     </div>
@@ -134,6 +135,7 @@ const overlayCanvas = document.querySelector<HTMLCanvasElement>("#overlay-canvas
 const placeholderEl = document.querySelector<HTMLDivElement>("#viewport-placeholder")!;
 const btnCamera = document.querySelector<HTMLButtonElement>("#btn-camera")!;
 const btnTorch = document.querySelector<HTMLButtonElement>("#btn-torch")!;
+const btnZoom = document.querySelector<HTMLButtonElement>("#btn-zoom")!;
 const scanFileInput = document.querySelector<HTMLInputElement>("#scan-file-input")!;
 const scanStatus = document.querySelector<HTMLDivElement>("#scan-status")!;
 const resultCard = document.querySelector<HTMLDivElement>("#result-card")!;
@@ -188,6 +190,8 @@ const captureCanvas = document.createElement("canvas");
 const captureCtx = captureCanvas.getContext("2d", { willReadFrequently: true })!;
 let mediaStream: MediaStream | null = null;
 let torchOn = false;
+let zoomPresets: number[] = [1];
+let zoomIdx = 0;
 let scanningPaused = false;
 let rafId = 0;
 let workerBusy = false;
@@ -477,6 +481,7 @@ async function startCamera(): Promise<void> {
     const caps = track?.getCapabilities?.() as MediaTrackCapabilities & {
       torch?: boolean;
       focusMode?: string[];
+      zoom?: { min?: number; max?: number; step?: number };
     };
     if (caps?.focusMode?.includes("continuous")) {
       track
@@ -489,6 +494,33 @@ async function startCamera(): Promise<void> {
       btnTorch.classList.remove("hidden");
     } else {
       btnTorch.classList.add("hidden");
+    }
+    if (
+      caps?.zoom &&
+      typeof caps.zoom.min === "number" &&
+      typeof caps.zoom.max === "number" &&
+      caps.zoom.max > caps.zoom.min + 0.1
+    ) {
+      const { min, max } = caps.zoom;
+      const candidates = [min, 2.0, 3.0];
+      const built: number[] = [];
+      for (const z of candidates) {
+        const clamped = Math.min(max, Math.max(min, z));
+        if (!built.some((p) => Math.abs(p - clamped) < 0.15)) {
+          built.push(clamped);
+        }
+      }
+      if (built.length === 1 && max > min + 0.15) {
+        built.push(max);
+      }
+      zoomPresets = built;
+      zoomIdx = 0;
+      btnZoom.textContent = `${Number(zoomPresets[0].toFixed(1))}x`;
+      btnZoom.classList.remove("hidden");
+    } else {
+      zoomPresets = [1];
+      zoomIdx = 0;
+      btnZoom.classList.add("hidden");
     }
 
     rafId = requestAnimationFrame(() => {
@@ -517,6 +549,10 @@ function stopCamera(): void {
   torchOn = false;
   btnTorch.textContent = "ライト";
   btnTorch.classList.add("hidden");
+  zoomPresets = [1];
+  zoomIdx = 0;
+  btnZoom.textContent = "1x";
+  btnZoom.classList.add("hidden");
   videoEl.srcObject = null;
   placeholderEl.classList.remove("hidden");
   btnCamera.textContent = "カメラ開始";
@@ -544,6 +580,23 @@ btnTorch.addEventListener("click", async () => {
     btnTorch.textContent = torchOn ? "ライト消灯" : "ライト";
   } catch {
     torchOn = false;
+  }
+});
+
+btnZoom.addEventListener("click", async () => {
+  if (!mediaStream || zoomPresets.length <= 1) return;
+  const track = mediaStream.getVideoTracks()[0];
+  if (!track) return;
+  const nextIdx = (zoomIdx + 1) % zoomPresets.length;
+  const target = zoomPresets[nextIdx];
+  try {
+    await track.applyConstraints({
+      advanced: [{ zoom: target } as unknown as MediaTrackConstraintSet],
+    });
+    zoomIdx = nextIdx;
+    btnZoom.textContent = `${Number(target.toFixed(1))}x`;
+  } catch {
+    // Ignore unsupported runtime zoom constraint failure
   }
 });
 

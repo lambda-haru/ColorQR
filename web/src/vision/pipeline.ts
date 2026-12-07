@@ -18,10 +18,16 @@ import {
   findBottomRightAlignment,
   readVersionFromFinders,
   refineBrCornerByFunctionPatterns,
+  refineFinderTripleOnRgba,
   scoreGridAlignment,
   solveHomography,
 } from "./homography.ts";
-import { adaptiveBinarize, downscaleRgbaForDetection } from "./preprocess.ts";
+import {
+  type GrayFrame,
+  adaptiveBinarize,
+  downscaleRgbaForDetection,
+  extractRoiGrayFrame,
+} from "./preprocess.ts";
 import {
   cleanImageToRgbGrid,
   sampleRgbGridFromHomography,
@@ -51,62 +57,86 @@ function buildVersionCandidates(nEst: number, versionHint: number | null): numbe
   return out;
 }
 
-async function runDetectionPass(
+async function runDetectionOnGrayFrame(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
-  maxDim: number,
+  gray: GrayFrame,
+  channel: "green" | "luma",
   windowRadius?: number,
   rowStep?: number,
-  channel: "green" | "luma" = "green",
-): Promise<{ readonly output: ScanOutput | null; readonly finderCount: number; readonly fullFinders: FinderCenter[] }> {
-  const gray = downscaleRgbaForDetection(rgba, width, height, maxDim, channel);
-  const binary = adaptiveBinarize(gray.luma, gray.width, gray.height, windowRadius);
-  const detFinders = detectFinderCenters(binary, gray.width, gray.height, rowStep);
+  biasFactor = 0.93,
+  minDelta = 4,
+): Promise<{
+  readonly output: ScanOutput | null;
+  readonly finderCount: number;
+  readonly fullFinders: FinderCenter[];
+}> {
+  const binary = adaptiveBinarize(
+    gray.luma,
+    gray.width,
+    gray.height,
+    windowRadius,
+    biasFactor,
+    minDelta,
+  );
+  const detFinders = detectFinderCenters(
+    binary,
+    gray.width,
+    gray.height,
+    rowStep,
+    gray.luma,
+  );
   const invScale = 1.0 / gray.scale;
 
-  const fullFinders: FinderCenter[] = detFinders.map((f) => ({
-    x: f.x * invScale,
-    y: f.y * invScale,
+  const toFullFinder = (f: FinderCenter): FinderCenter => ({
+    x: gray.offsetX + f.x * invScale,
+    y: gray.offsetY + f.y * invScale,
     moduleSize: f.moduleSize * invScale,
     count: f.count,
-  }));
+    contrast: f.contrast,
+  });
 
-  const triples = selectFinderTriples(detFinders, 4);
+  const toDetFinder = (f: FinderCenter): FinderCenter => ({
+    x: (f.x - gray.offsetX) * gray.scale,
+    y: (f.y - gray.offsetY) * gray.scale,
+    moduleSize: f.moduleSize * gray.scale,
+    count: f.count,
+    contrast: f.contrast,
+  });
+
+  const fullFinders: FinderCenter[] = detFinders.map(toFullFinder);
+  const triples = selectFinderTriples(detFinders, 6);
 
   for (const triple of triples) {
-    const tlFull: FinderCenter = {
-      x: triple.tl.x * invScale,
-      y: triple.tl.y * invScale,
-      moduleSize: triple.tl.moduleSize * invScale,
-      count: triple.tl.count,
-    };
-    const trFull: FinderCenter = {
-      x: triple.tr.x * invScale,
-      y: triple.tr.y * invScale,
-      moduleSize: triple.tr.moduleSize * invScale,
-      count: triple.tr.count,
-    };
-    const blFull: FinderCenter = {
-      x: triple.bl.x * invScale,
-      y: triple.bl.y * invScale,
-      moduleSize: triple.bl.moduleSize * invScale,
-      count: triple.bl.count,
-    };
+    const refined = refineFinderTripleOnRgba(
+      rgba,
+      width,
+      height,
+      toFullFinder(triple.tl),
+      toFullFinder(triple.tr),
+      toFullFinder(triple.bl),
+      channel,
+    );
+    const tlFull = refined.tl;
+    const trFull = refined.tr;
+    const blFull = refined.bl;
+    const tlDet = toDetFinder(tlFull);
+    const trDet = toDetFinder(trFull);
+    const blDet = toDetFinder(blFull);
 
     const nEst = estimateGridSize(tlFull, trFull, blFull);
     const versionHint = readVersionFromFinders(
       gray.luma,
       gray.width,
       gray.height,
-      triple.tl,
-      triple.tr,
-      triple.bl,
+      tlDet,
+      trDet,
+      blDet,
       nEst,
     );
     const nRawCandidates = buildVersionCandidates(nEst, versionHint);
-    const avgDetMod =
-      (triple.tl.moduleSize + triple.tr.moduleSize + triple.bl.moduleSize) / 3.0;
+    const avgDetMod = (tlDet.moduleSize + trDet.moduleSize + blDet.moduleSize) / 3.0;
     const avgFullMod = avgDetMod * invScale;
 
     interface ScoredCandidate {
@@ -119,8 +149,8 @@ async function runDetectionPass(
     const scoredCandidates: ScoredCandidate[] = [];
 
     for (const n of nRawCandidates) {
-      const affDet = buildAffineHomography(triple.tl, triple.tr, triple.bl, n);
-      const projDet = buildProjectiveInitialHomography(triple.tl, triple.tr, triple.bl, n);
+      const affDet = buildAffineHomography(tlDet, trDet, blDet, n);
+      const projDet = buildProjectiveInitialHomography(tlDet, trDet, blDet, n);
       const affFull = buildAffineHomography(tlFull, trFull, blFull, n);
       const projFull = buildProjectiveInitialHomography(tlFull, trFull, blFull, n);
       if (!affDet || !affFull) continue;
@@ -148,8 +178,8 @@ async function runDetectionPass(
 
       if (alignFound) {
         const alignFull: Point2D = {
-          x: alignFound.point.x * invScale,
-          y: alignFound.point.y * invScale,
+          x: gray.offsetX + alignFound.point.x * invScale,
+          y: gray.offsetY + alignFound.point.y * invScale,
         };
         const hPersp = solveHomography(
           [
@@ -167,14 +197,14 @@ async function runDetectionPass(
             { x: 3.5, y: n - 3.5 },
             { x: n - 6.5, y: n - 6.5 },
           ],
-          [triple.tl, triple.tr, triple.bl, alignFound.point],
+          [tlDet, trDet, blDet, alignFound.point],
         );
         if (hPersp) {
           hList.push(hPersp);
           quadH = hPersp;
           if (hPerspDet) {
             bestGeom =
-              scoreGridAlignment(gray.luma, gray.width, gray.height, hPerspDet, n) +
+              scoreGridAlignment(gray.luma, gray.width, gray.height, hPerspDet, n, avgDetMod) +
               alignFound.contrast * 0.5;
             if (n >= 45) {
               const ver = ((n - 21) >> 2) + 1;
@@ -183,13 +213,15 @@ async function runDetectionPass(
                 gray.width,
                 gray.height,
                 hPerspDet,
-                triple.tl,
-                triple.tr,
-                triple.bl,
+                tlDet,
+                trDet,
+                blDet,
                 ver,
                 avgDetMod,
                 alignFound.point,
                 invScale,
+                gray.offsetX,
+                gray.offsetY,
               );
             }
           }
@@ -201,21 +233,21 @@ async function runDetectionPass(
           projDet
             ? applyHomography(projDet, n - 3.5, n - 3.5)
             : {
-                x: triple.tr.x + triple.bl.x - triple.tl.x,
-                y: triple.tr.y + triple.bl.y - triple.tl.y,
+                x: trDet.x + blDet.x - tlDet.x,
+                y: trDet.y + blDet.y - tlDet.y,
               },
           {
-            x: triple.tr.x + triple.bl.x - triple.tl.x,
-            y: triple.tr.y + triple.bl.y - triple.tl.y,
+            x: trDet.x + blDet.x - tlDet.x,
+            y: trDet.y + blDet.y - tlDet.y,
           },
         ]) {
           const refDet = refineBrCornerByFunctionPatterns(
             gray.luma,
             gray.width,
             gray.height,
-            triple.tl,
-            triple.tr,
-            triple.bl,
+            tlDet,
+            trDet,
+            blDet,
             seed,
             n,
             avgDetMod,
@@ -233,7 +265,10 @@ async function runDetectionPass(
                 tlFull,
                 trFull,
                 blFull,
-                { x: brDet.x * invScale, y: brDet.y * invScale },
+                {
+                  x: gray.offsetX + brDet.x * invScale,
+                  y: gray.offsetY + brDet.y * invScale,
+                },
               ],
             );
             if (hRefFull) {
@@ -241,7 +276,7 @@ async function runDetectionPass(
               quadH = hRefFull;
               bestGeom = Math.max(
                 bestGeom,
-                scoreGridAlignment(gray.luma, gray.width, gray.height, refDet, n),
+                scoreGridAlignment(gray.luma, gray.width, gray.height, refDet, n, avgDetMod),
               );
             }
           }
@@ -251,7 +286,7 @@ async function runDetectionPass(
       if (projFull) hList.push(projFull);
       hList.push(affFull);
       if (bestGeom === -Infinity) {
-        bestGeom = scoreGridAlignment(gray.luma, gray.width, gray.height, affDet, n);
+        bestGeom = scoreGridAlignment(gray.luma, gray.width, gray.height, affDet, n, avgDetMod);
       }
 
       const hintBonus =
@@ -337,31 +372,115 @@ export async function scanRgbaFrame(
     return null;
   }
 
-  // Pass 1: Fast local-window detection at up to 1280px (box-averaged)
-  const pass1 = await runDetectionPass(rgba, width, height, 1280);
+  // Pass 1: Fast full-frame detection at up to 1280px (box-averaged green channel)
+  const pass1Gray = downscaleRgbaForDetection(rgba, width, height, 1280, "green");
+  const pass1 = await runDetectionOnGrayFrame(rgba, width, height, pass1Gray, "green");
   if (pass1.output) return pass1.output;
 
-  // Pass 2: Higher resolution for dense V20-V40 codes, or broad window / luma fallback
-  if (Math.max(width, height) > 1280) {
-    const pass2 = await runDetectionPass(
+  // Pass 2: Center-ROI native resolution with tight binarization window & rowStep=1
+  if (width >= 100 && height >= 100) {
+    const roiW = Math.max(42, Math.round(width * 0.68));
+    const roiH = Math.max(42, Math.round(height * 0.68));
+    const roiX = Math.floor((width - roiW) * 0.5);
+    const roiY = Math.floor((height - roiH) * 0.5);
+    const roiGray = extractRoiGrayFrame(
       rgba,
       width,
       height,
-      1920,
-      24,
-      Math.max(1, Math.floor(Math.min(1920, height) / 480)),
+      roiX,
+      roiY,
+      roiW,
+      roiH,
+      1.0,
       "green",
     );
-    if (pass2.output) return pass2.output;
-  } else if (pass1.finderCount < 3) {
-    const broadRad = Math.max(16, Math.floor(Math.min(width, height) / 6));
-    const pass2 = await runDetectionPass(rgba, width, height, 1280, broadRad, undefined, "green");
-    if (pass2.output) return pass2.output;
-    const pass2Luma = await runDetectionPass(rgba, width, height, 1280, undefined, undefined, "luma");
-    if (pass2Luma.output) return pass2Luma.output;
+    const pass2Roi = await runDetectionOnGrayFrame(
+      rgba,
+      width,
+      height,
+      roiGray,
+      "green",
+      10,
+      1,
+      0.955,
+      2,
+    );
+    if (pass2Roi.output) return pass2Roi.output;
   }
 
-  // Pass 3: Clean digital PNG fast-path fallback (handles module_size=1..2 or zero quiet zone)
+  // Pass 3: High-resolution full frame (for dense V20-V40) and broad/luma fallbacks
+  const longest = Math.max(width, height);
+  if (longest > 1280) {
+    const hiResGray = downscaleRgbaForDetection(rgba, width, height, 1920, "green");
+    const hiRowStep = Math.max(1, Math.floor(Math.min(1920, height) / 720));
+    const pass3Hi = await runDetectionOnGrayFrame(
+      rgba,
+      width,
+      height,
+      hiResGray,
+      "green",
+      20,
+      hiRowStep,
+    );
+    if (pass3Hi.output) return pass3Hi.output;
+  }
+
+  if (pass1.finderCount < 3) {
+    if (longest <= 1280) {
+      const broadRad = Math.max(16, Math.floor(Math.min(width, height) / 6));
+      const pass3Broad = await runDetectionOnGrayFrame(
+        rgba,
+        width,
+        height,
+        pass1Gray,
+        "green",
+        broadRad,
+      );
+      if (pass3Broad.output) return pass3Broad.output;
+    }
+    const lumaGray = downscaleRgbaForDetection(rgba, width, height, 1280, "luma");
+    const pass3Luma = await runDetectionOnGrayFrame(
+      rgba,
+      width,
+      height,
+      lumaGray,
+      "luma",
+    );
+    if (pass3Luma.output) return pass3Luma.output;
+  }
+
+  // Pass 4: Center-ROI 2x bilinear upscaled pass for distant tiny codes (1.2-2.2px modules)
+  const minDim = Math.min(width, height);
+  const cropSide = Math.min(width, height, 560, Math.max(120, Math.round(minDim * 0.52)));
+  if (cropSide >= 42 && minDim >= 64) {
+    const upX = Math.floor((width - cropSide) * 0.5);
+    const upY = Math.floor((height - cropSide) * 0.5);
+    const upGray = extractRoiGrayFrame(
+      rgba,
+      width,
+      height,
+      upX,
+      upY,
+      cropSide,
+      cropSide,
+      2.0,
+      "green",
+    );
+    const pass4Up = await runDetectionOnGrayFrame(
+      rgba,
+      width,
+      height,
+      upGray,
+      "green",
+      14,
+      2,
+      0.96,
+      2,
+    );
+    if (pass4Up.output) return pass4Up.output;
+  }
+
+  // Pass 5: Clean digital PNG fast-path fallback (handles module_size=1..2 or zero quiet zone)
   const clean = cleanImageToRgbGrid(rgba, width, height);
   if (clean) {
     try {

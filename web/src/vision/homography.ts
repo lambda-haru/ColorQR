@@ -179,9 +179,173 @@ const SCORE_OFFSETS: readonly (readonly [number, number])[] = [
   [0.82, 0.82],
 ];
 
+const SCORE_OFFSETS_TIGHT: readonly (readonly [number, number])[] = [
+  [0.5, 0.5],
+  [0.35, 0.35],
+  [0.65, 0.35],
+  [0.35, 0.65],
+  [0.65, 0.65],
+];
+
+const SCORE_OFFSETS_TINY: readonly (readonly [number, number])[] = [[0.5, 0.5]];
+
+function sampleRgbaChannelBilinear(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  fx: number,
+  fy: number,
+  useGreen: boolean,
+): number {
+  const cx = Math.max(0, Math.min(width - 1, fx));
+  const cy = Math.max(0, Math.min(height - 1, fy));
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = Math.min(width - 1, x0 + 1);
+  const y1 = Math.min(height - 1, y0 + 1);
+  const wx = cx - x0;
+  const wy = cy - y0;
+
+  const chVal = (x: number, y: number): number => {
+    const p = (y * width + x) * 4;
+    return useGreen
+      ? rgba[p + 1]
+      : (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+  };
+
+  return (
+    (1 - wx) * (1 - wy) * chVal(x0, y0) +
+    wx * (1 - wy) * chVal(x1, y0) +
+    (1 - wx) * wy * chVal(x0, y1) +
+    wx * wy * chVal(x1, y1)
+  );
+}
+
+/**
+ * Refine (TL, TR, BL) finder centers on the full-resolution RGBA frame using a
+ * rotated 7x7 monochrome finder template (coarse -> 0.25px subpixel search).
+ */
+export function refineFinderTripleOnRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  tl: FinderCenter,
+  tr: FinderCenter,
+  bl: FinderCenter,
+  channel: "green" | "luma" = "green",
+): { readonly tl: FinderCenter; readonly tr: FinderCenter; readonly bl: FinderCenter } {
+  const lenU = Math.hypot(tr.x - tl.x, tr.y - tl.y);
+  const lenV = Math.hypot(bl.x - tl.x, bl.y - tl.y);
+  if (lenU < 1e-6 || lenV < 1e-6) {
+    return { tl, tr, bl };
+  }
+  const ux0 = (tr.x - tl.x) / lenU;
+  const uy0 = (tr.y - tl.y) / lenU;
+  const vx0 = (bl.x - tl.x) / lenV;
+  const vy0 = (bl.y - tl.y) / lenV;
+  const useGreen = channel === "green";
+
+  const refineOne = (f: FinderCenter): FinderCenter => {
+    const mod = Math.max(0.8, f.moduleSize);
+    const ux = ux0 * mod;
+    const uy = uy0 * mod;
+    const vx = vx0 * mod;
+    const vy = vy0 * mod;
+
+    const evalFinder = (px: number, py: number): number => {
+      let coreSum = 0;
+      let ringSum = 0;
+      let outerSum = 0;
+      for (let dr = -3; dr <= 3; dr++) {
+        for (let dc = -3; dc <= 3; dc++) {
+          const sx = px + dc * ux + dr * vx - 0.5;
+          const sy = py + dc * uy + dr * vy - 0.5;
+          if (sx < -0.5 || sx > width - 0.5 || sy < -0.5 || sy > height - 0.5) {
+            return -Infinity;
+          }
+          const v = sampleRgbaChannelBilinear(rgba, width, height, sx, sy, useGreen);
+          const dist = Math.max(Math.abs(dr), Math.abs(dc));
+          if (dist <= 1) coreSum += v;
+          else if (dist === 2) ringSum += v;
+          else outerSum += v;
+        }
+      }
+      const coreDark = coreSum / 9.0;
+      const ringLight = ringSum / 16.0;
+      const outerDark = outerSum / 24.0;
+      if (ringLight - coreDark < 8.0 || ringLight - outerDark < 6.0) {
+        return -Infinity;
+      }
+      return (
+        Math.min(ringLight - coreDark, ringLight - outerDark) +
+        0.5 * (ringLight - 0.5 * (coreDark + outerDark))
+      );
+    };
+
+    const initContrast = evalFinder(f.x, f.y);
+    const rad = Math.max(1.5, Math.min(4.0, mod * 0.9));
+    const coarseStep = Math.max(0.5, mod * 0.25);
+
+    let bestContrast = initContrast;
+    let bestX = f.x;
+    let bestY = f.y;
+
+    for (let dy = -rad; dy <= rad + 1e-6; dy += coarseStep) {
+      for (let dx = -rad; dx <= rad + 1e-6; dx += coarseStep) {
+        const cx = f.x + dx;
+        const cy = f.y + dy;
+        const c = evalFinder(cx, cy);
+        if (c > bestContrast + 1e-6) {
+          bestContrast = c;
+          bestX = cx;
+          bestY = cy;
+        }
+      }
+    }
+
+    if (!Number.isFinite(bestContrast)) {
+      return f;
+    }
+
+    let fineContrast = bestContrast;
+    let fineX = bestX;
+    let fineY = bestY;
+    for (let dy = -0.75; dy <= 0.75 + 1e-6; dy += 0.25) {
+      for (let dx = -0.75; dx <= 0.75 + 1e-6; dx += 0.25) {
+        const cx = bestX + dx;
+        const cy = bestY + dy;
+        const c = evalFinder(cx, cy);
+        if (c > fineContrast + 1e-6) {
+          fineContrast = c;
+          fineX = cx;
+          fineY = cy;
+        }
+      }
+    }
+
+    const shift = Math.hypot(fineX - f.x, fineY - f.y);
+    const maxShift = Math.max(2.0, mod * 1.2);
+    if (
+      Number.isFinite(fineContrast) &&
+      fineContrast >= 12.0 &&
+      shift <= maxShift &&
+      (!Number.isFinite(initContrast) || fineContrast >= initContrast - 1e-6)
+    ) {
+      return { ...f, x: fineX, y: fineY, contrast: fineContrast };
+    }
+    return f;
+  };
+
+  return {
+    tl: refineOne(tl),
+    tr: refineOne(tr),
+    bl: refineOne(bl),
+  };
+}
+
 /**
  * Score how well homography `h` aligns monochrome timing patterns, white separators,
- * dark module, and outer finder B/W structures using 5-point edge-sensitive sampling.
+ * dark module, and outer finder B/W structures using module-size-aware sampling.
  */
 export function scoreGridAlignment(
   luma: Uint8Array,
@@ -189,16 +353,23 @@ export function scoreGridAlignment(
   height: number,
   h: HomographyMatrix,
   n: number,
+  avgMod = 8.0,
 ): number {
   const version = ((n - 21) >> 2) + 1;
+  const offsets =
+    avgMod >= 4.5
+      ? SCORE_OFFSETS
+      : avgMod >= 2.2
+        ? SCORE_OFFSETS_TIGHT
+        : SCORE_OFFSETS_TINY;
   let darkSum = 0;
   let darkCount = 0;
   let lightSum = 0;
   let lightCount = 0;
 
   const sampleMod = (r: number, c: number, isDark: boolean) => {
-    for (let s = 0; s < SCORE_OFFSETS.length; s++) {
-      const [ox, oy] = SCORE_OFFSETS[s];
+    for (let s = 0; s < offsets.length; s++) {
+      const [ox, oy] = offsets[s];
       const pt = applyHomography(h, c + ox, r + oy);
       if (pt.x < 1 || pt.x >= width - 1 || pt.y < 1 || pt.y >= height - 1) continue;
       const v = sampleLumaBilinear(luma, width, height, pt.x - 0.5, pt.y - 0.5);
@@ -342,12 +513,14 @@ function refineAlignmentAnchor(
 
   if (bestScore < minContrast - 5) return null;
 
-  const fineRad = Math.max(2, coarseStep + 1);
+  const fineStep = avgMod < 3.0 ? 0.25 : 0.5;
+  const fineRad =
+    avgMod < 3.0 ? Math.min(Math.max(1.5, coarseStep + 0.5), 1.5) : Math.max(2, coarseStep + 1);
   let fineBest = -Infinity;
   let fineX = bestX;
   let fineY = bestY;
-  for (let dy = -fineRad; dy <= fineRad; dy += 0.5) {
-    for (let dx = -fineRad; dx <= fineRad; dx += 0.5) {
+  for (let dy = -fineRad; dy <= fineRad + 1e-6; dy += fineStep) {
+    for (let dx = -fineRad; dx <= fineRad + 1e-6; dx += fineStep) {
       const c = evalTemplate(bestX + dx, bestY + dy);
       if (c > fineBest) {
         fineBest = c;
@@ -463,9 +636,16 @@ export function readVersionFromFinders(
   return null;
 }
 
+function medianSorted(vals: number[]): number {
+  vals.sort((a, b) => a - b);
+  const mid = vals.length >> 1;
+  return vals.length % 2 === 1 ? vals[mid] : 0.5 * (vals[mid - 1] + vals[mid]);
+}
+
 /**
  * Build a piecewise local-homography mesh across all alignment pattern anchors
- * for V7..V40, compensating for optical lens barrel/pincushion distortion.
+ * for V7..V40, compensating for optical lens barrel/pincushion distortion with
+ * neighborhood outlier rejection.
  */
 export function buildAlignmentMesh(
   luma: Uint8Array,
@@ -479,6 +659,8 @@ export function buildAlignmentMesh(
   avgModDet: number,
   brAlignDet?: Point2D | null,
   coordScale = 1.0,
+  offsetX = 0.0,
+  offsetY = 0.0,
 ): AlignmentMesh | null {
   const coords = ALIGNMENT_COORDS[version];
   if (!coords || coords.length < 3) return null;
@@ -487,29 +669,43 @@ export function buildAlignmentMesh(
   const searchRadius = Math.max(4, Math.round(avgModDet * 3.0));
 
   const scalePt = (p: Point2D): Point2D =>
-    coordScale === 1.0 ? p : { x: p.x * coordScale, y: p.y * coordScale };
+    coordScale === 1.0 && offsetX === 0.0 && offsetY === 0.0
+      ? p
+      : { x: offsetX + p.x * coordScale, y: offsetY + p.y * coordScale };
 
   const gridPts: Point2D[] = new Array(k * k);
-  const imgPts: Point2D[] = new Array(k * k);
+  const predDetPts: Point2D[] = new Array(k * k);
+  const rawDetPts: Point2D[] = new Array(k * k);
+  // 0 = unfound fallback, 1 = found interior alignment anchor, 2 = fixed corner/BR anchor
+  const anchorState = new Uint8Array(k * k);
 
   for (let ri = 0; ri < k; ri++) {
     for (let ci = 0; ci < k; ci++) {
       const idx = ri * k + ci;
       if (ri === 0 && ci === 0) {
         gridPts[idx] = { x: 3.5, y: 3.5 };
-        imgPts[idx] = scalePt(tlDet);
+        predDetPts[idx] = tlDet;
+        rawDetPts[idx] = tlDet;
+        anchorState[idx] = 2;
       } else if (ri === 0 && ci === k - 1) {
         gridPts[idx] = { x: n - 3.5, y: 3.5 };
-        imgPts[idx] = scalePt(trDet);
+        predDetPts[idx] = trDet;
+        rawDetPts[idx] = trDet;
+        anchorState[idx] = 2;
       } else if (ri === k - 1 && ci === 0) {
         gridPts[idx] = { x: 3.5, y: n - 3.5 };
-        imgPts[idx] = scalePt(blDet);
+        predDetPts[idx] = blDet;
+        rawDetPts[idx] = blDet;
+        anchorState[idx] = 2;
       } else {
         const gx = coords[ci] + 0.5;
         const gy = coords[ri] + 0.5;
+        const pred = applyHomography(hGlobalDet, gx, gy);
         gridPts[idx] = { x: gx, y: gy };
+        predDetPts[idx] = pred;
         if (ri === k - 1 && ci === k - 1 && brAlignDet) {
-          imgPts[idx] = scalePt(brAlignDet);
+          rawDetPts[idx] = brAlignDet;
+          anchorState[idx] = 2;
         } else {
           const found = refineAlignmentAnchor(
             luma,
@@ -522,11 +718,53 @@ export function buildAlignmentMesh(
             searchRadius,
             20,
           );
-          imgPts[idx] = scalePt(found ? found.point : applyHomography(hGlobalDet, gx, gy));
+          if (found) {
+            rawDetPts[idx] = found.point;
+            anchorState[idx] = 1;
+          } else {
+            rawDetPts[idx] = pred;
+            anchorState[idx] = 0;
+          }
         }
       }
     }
   }
+
+  // Reject isolated interior anchor false-snaps relative to 4-connected neighbors
+  const outlierThresh = Math.max(2.5, avgModDet * 1.25);
+  const filteredDetPts: Point2D[] = rawDetPts.slice();
+  for (let ri = 0; ri < k; ri++) {
+    for (let ci = 0; ci < k; ci++) {
+      const idx = ri * k + ci;
+      if (anchorState[idx] !== 1) continue;
+      const nbDx: number[] = [];
+      const nbDy: number[] = [];
+      for (const [dr, dc] of [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+      ] as const) {
+        const nr = ri + dr;
+        const nc = ci + dc;
+        if (nr < 0 || nr >= k || nc < 0 || nc >= k) continue;
+        const nIdx = nr * k + nc;
+        if (anchorState[nIdx] === 0) continue;
+        nbDx.push(rawDetPts[nIdx].x - predDetPts[nIdx].x);
+        nbDy.push(rawDetPts[nIdx].y - predDetPts[nIdx].y);
+      }
+      if (nbDx.length === 0) continue;
+      const medX = medianSorted(nbDx);
+      const medY = medianSorted(nbDy);
+      const resX = rawDetPts[idx].x - predDetPts[idx].x;
+      const resY = rawDetPts[idx].y - predDetPts[idx].y;
+      if (Math.hypot(resX - medX, resY - medY) > outlierThresh) {
+        filteredDetPts[idx] = { x: predDetPts[idx].x + medX, y: predDetPts[idx].y + medY };
+      }
+    }
+  }
+
+  const imgPts: Point2D[] = filteredDetPts.map(scalePt);
 
   const hFallback =
     solveHomography(

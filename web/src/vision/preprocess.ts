@@ -3,6 +3,19 @@ export interface GrayFrame {
   readonly width: number;
   readonly height: number;
   readonly scale: number;
+  readonly offsetX: number;
+  readonly offsetY: number;
+}
+
+function readRgbaChannel(
+  rgba: Uint8ClampedArray,
+  pixelIndex: number,
+  useGreen: boolean,
+): number {
+  const p = pixelIndex * 4;
+  return useGreen
+    ? rgba[p + 1]
+    : (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
 }
 
 /**
@@ -29,7 +42,7 @@ export function downscaleRgbaForDetection(
         luma[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
       }
     }
-    return { luma, width, height, scale: 1.0 };
+    return { luma, width, height, scale: 1.0, offsetX: 0, offsetY: 0 };
   }
 
   const scale = maxDim / longest;
@@ -63,7 +76,77 @@ export function downscaleRgbaForDetection(
     }
   }
 
-  return { luma, width: dw, height: dh, scale: actualScale };
+  return { luma, width: dw, height: dh, scale: actualScale, offsetX: 0, offsetY: 0 };
+}
+
+/**
+ * Extract a rectangular ROI at native or bilinearly upscaled resolution
+ * so distant tiny codes get >= 2-3px per module without running full-frame 2x.
+ */
+export function extractRoiGrayFrame(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  cropX: number,
+  cropY: number,
+  cropW: number,
+  cropH: number,
+  scaleFactor = 1.0,
+  channel: "green" | "luma" = "green",
+): GrayFrame {
+  const useGreen = channel === "green";
+  const x0 = Math.max(0, Math.min(width - 1, Math.floor(cropX)));
+  const y0 = Math.max(0, Math.min(height - 1, Math.floor(cropY)));
+  const x1 = Math.max(x0 + 1, Math.min(width, Math.ceil(cropX + cropW)));
+  const y1 = Math.max(y0 + 1, Math.min(height, Math.ceil(cropY + cropH)));
+  const cw = x1 - x0;
+  const ch = y1 - y0;
+
+  if (scaleFactor <= 1.0) {
+    const luma = new Uint8Array(cw * ch);
+    for (let ry = 0; ry < ch; ry++) {
+      const srcRow = (y0 + ry) * width + x0;
+      const dstRow = ry * cw;
+      for (let rx = 0; rx < cw; rx++) {
+        luma[dstRow + rx] = readRgbaChannel(rgba, srcRow + rx, useGreen);
+      }
+    }
+    return { luma, width: cw, height: ch, scale: 1.0, offsetX: x0, offsetY: y0 };
+  }
+
+  const dw = Math.max(21, Math.round(cw * scaleFactor));
+  const actualScale = dw / cw;
+  const dh = Math.max(21, Math.round(ch * actualScale));
+  const luma = new Uint8Array(dw * dh);
+
+  for (let oy = 0; oy < dh; oy++) {
+    const sy = Math.max(0, Math.min(ch - 1, (oy + 0.5) / actualScale - 0.5));
+    const iy0 = Math.floor(sy);
+    const iy1 = Math.min(ch - 1, iy0 + 1);
+    const wy = sy - iy0;
+    const w0y = 1.0 - wy;
+    const row0 = (y0 + iy0) * width + x0;
+    const row1 = (y0 + iy1) * width + x0;
+    const dstRow = oy * dw;
+
+    for (let ox = 0; ox < dw; ox++) {
+      const sx = Math.max(0, Math.min(cw - 1, (ox + 0.5) / actualScale - 0.5));
+      const ix0 = Math.floor(sx);
+      const ix1 = Math.min(cw - 1, ix0 + 1);
+      const wx = sx - ix0;
+      const w0x = 1.0 - wx;
+
+      const v00 = readRgbaChannel(rgba, row0 + ix0, useGreen);
+      const v10 = readRgbaChannel(rgba, row0 + ix1, useGreen);
+      const v01 = readRgbaChannel(rgba, row1 + ix0, useGreen);
+      const v11 = readRgbaChannel(rgba, row1 + ix1, useGreen);
+      luma[dstRow + ox] = Math.round(
+        w0y * (w0x * v00 + wx * v10) + wy * (w0x * v01 + wx * v11),
+      );
+    }
+  }
+
+  return { luma, width: dw, height: dh, scale: actualScale, offsetX: x0, offsetY: y0 };
 }
 
 /**
@@ -76,6 +159,8 @@ export function adaptiveBinarize(
   width: number,
   height: number,
   windowRadius?: number,
+  biasFactor = 0.93,
+  minDelta = 4,
 ): Uint8Array {
   const radius =
     windowRadius ?? Math.max(12, Math.min(36, Math.floor(Math.min(width, height) / 20)));
@@ -108,7 +193,7 @@ export function adaptiveBinarize(
       const sum = sat[s1 + x1 + 1] - sat[s0 + x1 + 1] - sat[s1 + x0] + sat[s0 + x0];
       const mean = sum / area;
       const val = luma[rowOff + x];
-      binary[rowOff + x] = val < mean * 0.93 && val < mean - 4 ? 1 : 0;
+      binary[rowOff + x] = val < mean * biasFactor && val < mean - minDelta ? 1 : 0;
     }
   }
 

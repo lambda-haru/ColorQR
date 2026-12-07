@@ -3,6 +3,7 @@ export interface FinderCenter {
   y: number;
   moduleSize: number;
   count: number;
+  contrast?: number;
 }
 
 export interface FinderTriple {
@@ -17,8 +18,8 @@ function checkRatio11311(stateCount: readonly number[]): number | null {
     stateCount[0] + stateCount[1] + stateCount[2] + stateCount[3] + stateCount[4];
   if (total < 7) return null;
   const unit = total / 7.0;
-  const maxVar = unit < 2.5 ? 0.85 : unit * 0.55;
-  const maxVar3 = unit < 2.5 ? 1.5 : 3.0 * maxVar;
+  const maxVar = unit < 2.5 ? 0.9 : unit * 0.55;
+  const maxVar3 = unit < 2.5 ? 1.65 : 3.0 * maxVar;
   if (
     Math.abs(stateCount[0] - unit) <= maxVar &&
     Math.abs(stateCount[1] - unit) <= maxVar &&
@@ -171,11 +172,77 @@ function crossCheckDiagonal(
   return false;
 }
 
+function sampleLumaBilinearClamped(
+  luma: Uint8Array,
+  width: number,
+  height: number,
+  fx: number,
+  fy: number,
+): number {
+  const cx = Math.max(0, Math.min(width - 1, fx));
+  const cy = Math.max(0, Math.min(height - 1, fy));
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = Math.min(width - 1, x0 + 1);
+  const y1 = Math.min(height - 1, y0 + 1);
+  const wx = cx - x0;
+  const wy = cy - y0;
+  return (
+    (1 - wx) * (1 - wy) * luma[y0 * width + x0] +
+    wx * (1 - wy) * luma[y0 * width + x1] +
+    (1 - wx) * wy * luma[y1 * width + x0] +
+    wx * wy * luma[y1 * width + x1]
+  );
+}
+
+/**
+ * Measure 7x7 monochrome finder contrast in grayscale around candidate (cx, cy).
+ */
+export function evaluateFinderGrayscaleContrast(
+  luma: Uint8Array,
+  width: number,
+  height: number,
+  cx: number,
+  cy: number,
+  modSize: number,
+): number {
+  let coreSum = 0;
+  let ringSum = 0;
+  let outerSum = 0;
+
+  for (let dr = -3; dr <= 3; dr++) {
+    for (let dc = -3; dc <= 3; dc++) {
+      const sx = cx + dc * modSize - 0.5;
+      const sy = cy + dr * modSize - 0.5;
+      if (sx < -0.5 || sx > width - 0.5 || sy < -0.5 || sy > height - 0.5) {
+        return -Infinity;
+      }
+      const v = sampleLumaBilinearClamped(luma, width, height, sx, sy);
+      const dist = Math.max(Math.abs(dr), Math.abs(dc));
+      if (dist <= 1) coreSum += v;
+      else if (dist === 2) ringSum += v;
+      else outerSum += v;
+    }
+  }
+
+  const coreDark = coreSum / 9.0;
+  const ringLight = ringSum / 16.0;
+  const outerDark = outerSum / 24.0;
+  if (ringLight - coreDark < 8.0 || ringLight - outerDark < 6.0) {
+    return -Infinity;
+  }
+  return (
+    Math.min(ringLight - coreDark, ringLight - outerDark) +
+    0.5 * (ringLight - 0.5 * (coreDark + outerDark))
+  );
+}
+
 export function detectFinderCenters(
   binary: Uint8Array,
   width: number,
   height: number,
   rowStep?: number,
+  luma?: Uint8Array,
 ): FinderCenter[] {
   const clusters: FinderCenter[] = [];
   const step = rowStep ?? Math.max(1, Math.floor(height / 360));
@@ -217,29 +284,40 @@ export function detectFinderCenters(
     const ix = Math.round(hCheck.center);
     if (ix < 0 || ix >= width) return;
 
-    if (
-      !crossCheckDiagonal(
-        binary,
-        width,
-        height,
-        ix,
-        iy,
-        Math.ceil(hCheck.total * 0.6),
-        hCheck.total,
-      )
-    ) {
-      return;
-    }
-
     const estMod = (hCheck.total + vCheck.total) / 14.0;
     const cx = hCheck.center;
     const cy = vCheck.center;
+    let contrast: number | undefined;
+
+    const diagOk = crossCheckDiagonal(
+      binary,
+      width,
+      height,
+      ix,
+      iy,
+      Math.ceil(hCheck.total * 0.6),
+      hCheck.total,
+    );
+    if (luma) {
+      const cVal = evaluateFinderGrayscaleContrast(luma, width, height, cx, cy, estMod);
+      if (Number.isFinite(cVal)) {
+        contrast = cVal;
+      }
+      if (!diagOk && (estMod >= 2.3 || (contrast ?? -Infinity) < 14.0)) {
+        return;
+      }
+      if (estMod < 2.3 && (contrast ?? -Infinity) < 10.0) {
+        return;
+      }
+    } else if (!diagOk) {
+      return;
+    }
 
     for (const c of clusters) {
       const dist = Math.hypot(cx - c.x, cy - c.y);
       const maxMod = Math.max(estMod, c.moduleSize);
       if (
-        dist <= Math.max(10.0, maxMod * 2.2) &&
+        dist <= Math.max(3.0, maxMod * 2.0) &&
         Math.abs(estMod - c.moduleSize) <= Math.max(1.5, maxMod * 0.5)
       ) {
         const w = c.count + 1;
@@ -247,11 +325,20 @@ export function detectFinderCenters(
         c.y = (c.y * c.count + cy) / w;
         c.moduleSize = (c.moduleSize * c.count + estMod) / w;
         c.count = w;
+        if (contrast !== undefined) {
+          c.contrast = Math.max(c.contrast ?? -Infinity, contrast);
+        }
         return;
       }
     }
 
-    clusters.push({ x: cx, y: cy, moduleSize: estMod, count: 1 });
+    clusters.push({
+      x: cx,
+      y: cy,
+      moduleSize: estMod,
+      count: 1,
+      contrast,
+    });
   };
 
   for (let y = 0; y < height; y += step) {
@@ -305,16 +392,28 @@ export function detectFinderCenters(
 
 export function selectFinderTriples(
   clusters: readonly FinderCenter[],
-  maxCandidates = 4,
+  maxCandidates = 6,
 ): FinderTriple[] {
   if (clusters.length < 3) return [];
-  const top = clusters.slice(0, 12);
+  const pool: FinderCenter[] = clusters.slice(0, 10);
+  if (clusters.length > 10 && pool.length < 18) {
+    const rest = clusters
+      .slice(10)
+      .sort(
+        (a, b) =>
+          (b.contrast ?? 0) - (a.contrast ?? 0) || a.moduleSize - b.moduleSize,
+      );
+    for (const c of rest) {
+      if (pool.length >= 18) break;
+      pool.push(c);
+    }
+  }
   const triples: FinderTriple[] = [];
 
-  for (let i = 0; i < top.length; i++) {
-    for (let j = i + 1; j < top.length; j++) {
-      for (let k = j + 1; k < top.length; k++) {
-        const pts = [top[i], top[j], top[k]];
+  for (let i = 0; i < pool.length; i++) {
+    for (let j = i + 1; j < pool.length; j++) {
+      for (let k = j + 1; k < pool.length; k++) {
+        const pts = [pool[i], pool[j], pool[k]];
         const minMs = Math.min(pts[0].moduleSize, pts[1].moduleSize, pts[2].moduleSize);
         const maxMs = Math.max(pts[0].moduleSize, pts[1].moduleSize, pts[2].moduleSize);
         if (maxMs / minMs > 1.85) continue;
@@ -372,12 +471,21 @@ export function selectFinderTriples(
         const tr = cross > 0 ? pA : pB;
         const bl = cross > 0 ? pB : pA;
 
-        // Higher score = stronger cluster support + better right-angle isosceles geometry
-        const support = tl.count + tr.count + bl.count;
+        // Higher score = log cluster support + grayscale contrast + right-angle geometry
+        const support =
+          Math.log2(1 + tl.count) +
+          Math.log2(1 + tr.count) +
+          Math.log2(1 + bl.count);
+        const contrastBonus =
+          tl.contrast !== undefined &&
+          tr.contrast !== undefined &&
+          bl.contrast !== undefined
+            ? Math.min(60.0, (tl.contrast + tr.contrast + bl.contrast) / 3.0) * 0.12
+            : 0.0;
         const hypErr = Math.abs(dHyp - Math.hypot(d1, d2)) / (dHyp + 1e-9);
         const geomPenalty =
           (legRatio - 1.0) * 6.0 + Math.abs(cosTheta) * 8.0 + hypErr * 8.0;
-        const score = support - geomPenalty;
+        const score = support + contrastBonus - geomPenalty;
         triples.push({ tl, tr, bl, score });
       }
     }

@@ -216,6 +216,7 @@ function generatePhoneCameraFrame(
     readonly blurSigma: number;
     readonly barrelK1?: number;
     readonly bg?: number;
+    readonly clutterStripes?: boolean;
   },
 ): { readonly rgba: Uint8ClampedArray; readonly width: number; readonly height: number } {
   const cmyB64 = Buffer.from(cmy).toString("base64");
@@ -232,6 +233,13 @@ code_px = int(W * opts["fill"])
 src_hi = cv2.resize(pad, (code_px, code_px), interpolation=cv2.INTER_NEAREST)
 bg = opts.get("bg", 30)
 canvas = np.full((H, W, 3), bg, dtype=np.uint8)
+if opts.get("clutterStripes", False):
+    for row in range(0, H, 8):
+        if (row // 8) % 2 == 0:
+            canvas[row:row+3, :] = (50, 50, 50)
+    for col in range(0, W, 14):
+        if (col // 14) % 2 == 0:
+            canvas[:, col:col+4] = np.minimum(canvas[:, col:col+4], 85)
 ox = (W - code_px) // 2
 oy = (H - code_px) // 2
 canvas[oy:oy+code_px, ox:ox+code_px] = src_hi
@@ -327,5 +335,55 @@ test("scanRgbaFrame decodes realistic portrait phone frames for V10, V20, and V2
     const out = await scanRgbaFrame(frame.rgba, frame.width, frame.height);
     assert.ok(out !== null, `Failed phone scan for ${tc.label}`);
     assert.equal(out.result.text, payload);
+  }
+});
+
+test("scanRgbaFrame decodes distant small codes and cluttered backgrounds", async () => {
+  const shortPayload = "https://colorqr.example.com/far-small-test/日本語12345";
+  const medPayload = "ColorQR distant V10 & V20 recognition test 日本語 0123456789 ".repeat(4);
+
+  const cases = [
+    {
+      label: "V4 far 1080p fill=0.12",
+      payload: shortPayload,
+      version: 4,
+      opts: { width: 1080, height: 1920, fill: 0.12, rotDeg: 6, tiltX: 0.04, tiltY: 0.03, blurSigma: 0.45, bg: 40 },
+    },
+    {
+      label: "V10 far 1080p fill=0.18",
+      payload: medPayload,
+      version: 10,
+      opts: { width: 1080, height: 1920, fill: 0.18, rotDeg: -5, tiltX: 0.03, tiltY: 0.03, blurSigma: 0.45, bg: 40 },
+    },
+    {
+      label: "V4 tiny 720p cluttered bg fill=0.16",
+      payload: shortPayload,
+      version: 4,
+      opts: { width: 720, height: 1280, fill: 0.16, rotDeg: 4, tiltX: 0.02, tiltY: 0.02, blurSigma: 0.4, bg: 220, clutterStripes: true },
+    },
+    {
+      label: "V20 far 1080p fill=0.34",
+      payload: medPayload,
+      version: 20,
+      opts: { width: 1080, height: 1920, fill: 0.34, rotDeg: 4, tiltX: 0.03, tiltY: 0.03, blurSigma: 0.5, bg: 35 },
+    },
+    {
+      label: "V4 very tiny 1080p fill=0.085 (2x upscaled ROI)",
+      payload: shortPayload,
+      version: 4,
+      opts: { width: 1080, height: 1920, fill: 0.085, rotDeg: 3, tiltX: 0.02, tiltY: 0.02, blurSigma: 0.3, bg: 40 },
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const mat = await encodeMatrix(tc.payload, {
+      ecLevel: ECLevel.M,
+      version: tc.version,
+      compress: "off",
+    });
+    const frame = generatePhoneCameraFrame(mat.cmy, mat.size, tc.opts);
+    const out = await scanRgbaFrame(frame.rgba, frame.width, frame.height);
+    assert.ok(out !== null, `Failed distant scan for ${tc.label}`);
+    assert.equal(out.result.text, tc.payload);
   }
 });
