@@ -502,7 +502,8 @@ async function startCamera(): Promise<void> {
       caps.zoom.max > caps.zoom.min + 0.1
     ) {
       const { min, max } = caps.zoom;
-      const candidates = [min, 2.0, 3.0];
+      const baseZoom = max >= 1.0 ? Math.max(1.0, min) : min;
+      const candidates = [baseZoom, 2.0, 3.0];
       const built: number[] = [];
       for (const z of candidates) {
         const clamped = Math.min(max, Math.max(min, z));
@@ -510,13 +511,27 @@ async function startCamera(): Promise<void> {
           built.push(clamped);
         }
       }
-      if (built.length === 1 && max > min + 0.15) {
+      if (built.length === 1 && max > baseZoom + 0.15) {
         built.push(max);
       }
       zoomPresets = built;
       zoomIdx = 0;
-      btnZoom.textContent = `${Number(zoomPresets[0].toFixed(1))}x`;
-      btnZoom.classList.remove("hidden");
+      if (zoomPresets.length > 1) {
+        const curZoom = (
+          track.getSettings?.() as (MediaTrackSettings & { zoom?: number }) | undefined
+        )?.zoom;
+        if (typeof curZoom === "number" && Math.abs(curZoom - zoomPresets[0]) > 0.1) {
+          track
+            .applyConstraints({
+              advanced: [{ zoom: zoomPresets[0] } as unknown as MediaTrackConstraintSet],
+            })
+            .catch(() => {});
+        }
+        btnZoom.textContent = `${Number(zoomPresets[0].toFixed(1))}x`;
+        btnZoom.classList.remove("hidden");
+      } else {
+        btnZoom.classList.add("hidden");
+      }
     } else {
       zoomPresets = [1];
       zoomIdx = 0;
