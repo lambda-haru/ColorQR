@@ -173,6 +173,7 @@ _CCI_TABLE: dict[Mode, tuple[int, int, int]] = {
     Mode.BYTE: (10, 16, 16),
     Mode.KANJI: (10, 12, 14),
     Mode.ZLIB: (10, 16, 16),
+    Mode.META: (8, 8, 8),
 }
 
 

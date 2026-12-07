@@ -8,7 +8,10 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from colorqr.calibration import classify_rgb_grid
-from colorqr.data_encoding import decode_data_codewords, select_version_and_encode_data
+from colorqr.data_encoding import (
+    decode_data_codewords_with_meta,
+    select_version_and_encode_data,
+)
 from colorqr.format_info import decode_format_info_channels, decode_version_info
 from colorqr.image_io import image_to_rgb_grid, render_png
 from colorqr.layout import (
@@ -32,6 +35,8 @@ def encode_matrix(
     version: int | None = None,
     compress: str = "auto",
     masks: tuple[int, int, int] | None = None,
+    *,
+    extension: str | None = None,
 ) -> ColorQRMatrix:
     """Encode a string or byte payload into a ColorQRMatrix."""
     ec = ECLevel.parse(ec_level)
@@ -40,7 +45,7 @@ def encode_matrix(
             raise ValueError(f"masks must be a 3-tuple of ints in 0..7, got {masks!r}")
 
     sel_version, data_cw, _, _ = select_version_and_encode_data(
-        data, ec, version=version, compress=compress
+        data, ec, version=version, compress=compress, extension=extension
     )
     spec = get_rs_spec(sel_version, ec)
     codewords = rs_encode_and_interleave(data_cw, spec)
@@ -71,6 +76,7 @@ def encode_to_png(
     module_size: int = 10,
     quiet_zone: int = 4,
     masks: tuple[int, int, int] | None = None,
+    extension: str | None = None,
 ) -> Image.Image:
     """Encode payload into a ColorQR symbol and render/optionally save as sRGB PNG."""
     matrix = encode_matrix(
@@ -79,6 +85,7 @@ def encode_to_png(
         version=version,
         compress=compress,
         masks=masks,
+        extension=extension,
     )
     img = render_png(matrix, module_size=module_size, quiet_zone=quiet_zone)
     if output_path is not None:
@@ -119,7 +126,9 @@ def decode_matrix(cmy_grid: NDArray[np.uint8] | NDArray[np.integer]) -> DecodeRe
 
     codewords = unpack_cmy_bits_to_codewords(unmasked_bits, spec.total_codewords)
     data_cw, corrected_errors = rs_deinterleave_and_decode(codewords, spec)
-    raw_bytes, modes, compressed = decode_data_codewords(data_cw, version)
+    raw_bytes, modes, compressed, extension = decode_data_codewords_with_meta(
+        data_cw, version
+    )
 
     return DecodeResult(
         data=raw_bytes,
@@ -130,6 +139,7 @@ def decode_matrix(cmy_grid: NDArray[np.uint8] | NDArray[np.integer]) -> DecodeRe
         compressed=compressed,
         corrected_errors=corrected_errors,
         format_bit_errors=fmt_bit_errors,
+        extension=extension,
     )
 
 

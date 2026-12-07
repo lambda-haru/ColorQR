@@ -25,6 +25,29 @@ def _read_payload(args: argparse.Namespace) -> str | bytes | None:
     return None
 
 
+def _resolve_extension(args: argparse.Namespace) -> str | None:
+    if args.no_ext:
+        return None
+    if args.ext is not None:
+        return args.ext
+    if args.from_file:
+        return Path(args.from_file).suffix or None
+    return None
+
+
+def _add_extension_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--ext",
+        default=None,
+        help="Explicit file extension metadata (e.g. png, pdf)",
+    )
+    subparser.add_argument(
+        "--no-ext",
+        action="store_true",
+        help="Do not auto-attach extension metadata when reading --from-file",
+    )
+
+
 def _cmd_encode(args: argparse.Namespace) -> int:
     payload = _read_payload(args)
     if payload is None:
@@ -56,6 +79,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         ec_level=args.ec,
         version=args.version,
         compress=args.compress,
+        extension=_resolve_extension(args),
     )
     img = render_png(
         matrix,
@@ -88,15 +112,17 @@ def _cmd_decode(args: argparse.Namespace) -> int:
         if text is not None:
             print(text)
         else:
-            print(f"<binary {len(res.data)} bytes: {res.data[:32].hex()}...>")
+            ext_part = f" (.{res.extension})" if res.extension else ""
+            print(f"<binary {len(res.data)} bytes{ext_part}: {res.data[:32].hex()}...>")
 
     if args.info:
         modes_str = ",".join(m.name for m in res.modes) if res.modes else "NONE"
+        ext_info = f" ext={res.extension}" if res.extension is not None else ""
         print(
             f"[info] version={res.version} ec={res.ec_level.value} "
             f"masks={res.masks} modes={modes_str} compressed={res.compressed} "
             f"bytes={len(res.data)} rs_errors={res.corrected_errors} "
-            f"fmt_bit_errors={res.format_bit_errors}",
+            f"fmt_bit_errors={res.format_bit_errors}{ext_info}",
             file=sys.stderr if args.raw else sys.stdout,
         )
     return 0
@@ -140,6 +166,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         compress=args.compress,
         module_size=args.module_size,
         quiet_zone=args.quiet_zone,
+        extension=_resolve_extension(args),
     )
 
     out_dir = Path(args.output_dir)
@@ -230,6 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Generate a standard monochrome QR code using the qrcode module",
     )
+    _add_extension_args(p_enc)
     p_enc.add_argument("-q", "--quiet", action="store_true", help="Suppress status output")
     p_enc.set_defaults(func=_cmd_encode)
 
@@ -283,6 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Scale ColorQR in comparison.png to match Standard QR pixel dimensions",
     )
+    _add_extension_args(p_cmp)
     p_cmp.add_argument("-q", "--quiet", action="store_true", help="Suppress comparison summary")
     p_cmp.set_defaults(func=_cmd_compare)
 

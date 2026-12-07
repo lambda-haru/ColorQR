@@ -121,6 +121,7 @@ const CCI_TABLE: Record<number, readonly [number, number, number]> = {
   [Mode.BYTE]: [10, 16, 16],
   [Mode.KANJI]: [10, 12, 14],
   [Mode.ZLIB]: [10, 16, 16],
+  [Mode.META]: [8, 8, 8],
 };
 
 export function cciBits(mode: Mode, version: number): number {

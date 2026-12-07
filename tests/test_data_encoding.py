@@ -3,11 +3,17 @@
 import pytest
 
 from colorqr.data_encoding import (
+    _BitWriter,
     decode_data_codewords,
+    decode_data_codewords_with_meta,
+    decode_meta_tlv,
+    encode_meta_tlv,
+    extract_extension_from_filename,
+    normalize_extension,
     optimal_segment_str,
     select_version_and_encode_data,
 )
-from colorqr.types import CapacityError, DecodeError, ECLevel, Mode
+from colorqr.types import CapacityError, DecodeError, ECLevel, MetaTag, Mode
 
 
 @pytest.mark.parametrize(
@@ -109,3 +115,83 @@ def test_corrupt_zlib_stream_raises_decode_error() -> None:
     cw = bytes([b0, b1, 0xFF, 0xFE, 0xFD, 0xFC, 0x00])
     with pytest.raises(DecodeError):
         decode_data_codewords(cw, 1)
+
+
+def test_meta_extension_roundtrip_and_backward_compatibility() -> None:
+    payload = b"\x89PNG\r\n\x1a\n" + bytes(range(64)) * 3
+    for compress in ("off", "auto", "on"):
+        v, cw, modes, comp = select_version_and_encode_data(
+            payload, ECLevel.M, compress=compress, extension="png"
+        )
+        assert Mode.META in modes
+        raw, dec_modes, dec_comp, dec_ext = decode_data_codewords_with_meta(cw, v)
+        assert raw == payload
+        assert dec_modes == modes
+        assert dec_comp == comp
+        assert dec_ext == "png"
+
+    # Backward compatibility: None and empty string emit no Mode.META and stay identical
+    v_none, cw_none, modes_none, _ = select_version_and_encode_data(
+        payload, ECLevel.M, compress="off", extension=None
+    )
+    v_empty, cw_empty, modes_empty, _ = select_version_and_encode_data(
+        payload, ECLevel.M, compress="off", extension="  .  "
+    )
+    assert Mode.META not in modes_none
+    assert (v_none, cw_none, modes_none) == (v_empty, cw_empty, modes_empty)
+    raw, _, _, dec_ext = decode_data_codewords_with_meta(cw_none, v_none)
+    assert raw == payload
+    assert dec_ext is None
+
+
+def test_extension_normalization_and_validation() -> None:
+    assert normalize_extension(" .PNG ") == "png"
+    assert normalize_extension(".tar.gz") == "tar.gz"
+    assert normalize_extension(None) is None
+    assert normalize_extension("...") is None
+
+    assert extract_extension_from_filename("photo.PNG") == "png"
+    assert extract_extension_from_filename("dir.v1/file") is None
+    assert extract_extension_from_filename(".env") is None
+
+    for bad in ("../etc", "a/b", "a\\b", "a\x00b", "a" * 65):
+        with pytest.raises(ValueError):
+            normalize_extension(bad)
+
+
+def test_meta_tlv_skips_unknown_future_tags_and_rejects_truncation() -> None:
+    body = (
+        bytes([0x02, 10])
+        + b"report.pdf"
+        + bytes([int(MetaTag.EXTENSION), 3])
+        + b"pdf"
+        + bytes([0x7F, 2])
+        + b"\xde\xad"
+    )
+    assert decode_meta_tlv(body) == "pdf"
+    assert encode_meta_tlv("pdf") == bytes([int(MetaTag.EXTENSION), 3]) + b"pdf"
+
+    # Build a full bitstream containing Mode.META with future tags followed by Mode.BYTE
+    writer = _BitWriter()
+    writer.write_bits(int(Mode.META), 4)
+    writer.write_bits(len(body), 8)
+    for b in body:
+        writer.write_bits(b, 8)
+    data_payload = b"%PDF-1.7 test"
+    writer.write_bits(int(Mode.BYTE), 4)
+    writer.write_bits(len(data_payload), 10)
+    for b in data_payload:
+        writer.write_bits(b, 8)
+    cw = writer.to_padded_codewords(57)
+
+    raw, modes, compressed, dec_ext = decode_data_codewords_with_meta(cw, version=1)
+    assert raw == data_payload
+    assert modes == (Mode.META, Mode.BYTE)
+    assert not compressed
+    assert dec_ext == "pdf"
+
+    # Truncated TLV header or value must raise DecodeError
+    with pytest.raises(DecodeError):
+        decode_meta_tlv(bytes([0x01]))
+    with pytest.raises(DecodeError):
+        decode_meta_tlv(bytes([0x01, 5, ord("p"), ord("d")]))

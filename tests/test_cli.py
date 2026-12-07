@@ -5,6 +5,7 @@ from PIL import Image
 
 from colorqr.cli import main
 from colorqr.codec import decode_image
+from colorqr.types import Mode
 
 
 def test_cli_encode_decode_text_roundtrip(tmp_path, capsys) -> None:
@@ -112,3 +113,55 @@ def test_cli_compare_standard_overflow_still_writes_colorqr(tmp_path, capsys) ->
     assert not (out_dir / "standard.png").exists()
     assert not (out_dir / "comparison.png").exists()
     assert decode_image(out_dir / "colorqr.png").data == raw
+
+
+def test_cli_binary_extension_metadata_auto_override_and_no_ext(tmp_path, capsys) -> None:
+    src_png = tmp_path / "sample.png"
+    payload = b"\x89PNG\r\n\x1a\n" + bytes(range(128))
+    src_png.write_bytes(payload)
+
+    # 1. Auto-detect extension from --from-file
+    qr_auto = tmp_path / "qr_auto.png"
+    assert main(["encode", "--from-file", str(src_png), "-o", str(qr_auto), "-q"]) == 0
+    dec_auto = decode_image(qr_auto)
+    assert dec_auto.data == payload
+    assert dec_auto.extension == "png"
+    assert Mode.META in dec_auto.modes
+
+    capsys.readouterr()
+    assert main(["decode", str(qr_auto), "--info"]) == 0
+    out_auto = capsys.readouterr().out
+    assert "(.png)" in out_auto
+    assert "ext=png" in out_auto
+
+    # 2. Override extension with --ext
+    qr_override = tmp_path / "qr_override.png"
+    assert (
+        main(
+            [
+                "encode",
+                "--from-file",
+                str(src_png),
+                "--ext",
+                "pdf",
+                "-o",
+                str(qr_override),
+                "-q",
+            ]
+        )
+        == 0
+    )
+    dec_override = decode_image(qr_override)
+    assert dec_override.data == payload
+    assert dec_override.extension == "pdf"
+
+    # 3. Suppress extension with --no-ext
+    qr_noext = tmp_path / "qr_noext.png"
+    assert (
+        main(["encode", "--from-file", str(src_png), "--no-ext", "-o", str(qr_noext), "-q"])
+        == 0
+    )
+    dec_noext = decode_image(qr_noext)
+    assert dec_noext.data == payload
+    assert dec_noext.extension is None
+    assert Mode.META not in dec_noext.modes

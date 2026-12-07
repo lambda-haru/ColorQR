@@ -103,6 +103,7 @@ def compare_qr(
     compress: str = "auto",
     module_size: int = 10,
     quiet_zone: int = 4,
+    extension: str | None = None,
 ) -> ComparisonReport:
     """Encode payload with both ColorQR and standard QR and gather metrics."""
     ec = ECLevel.parse(ec_level)
@@ -113,6 +114,7 @@ def compare_qr(
         ec_level=ec,
         version=version,
         compress=compress,
+        extension=extension,
     )
     c_img = render_png(c_matrix, module_size=module_size, quiet_zone=quiet_zone)
 

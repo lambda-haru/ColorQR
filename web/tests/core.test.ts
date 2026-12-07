@@ -4,6 +4,10 @@ import test from "node:test";
 import { decodeMatrix, encodeMatrix } from "../src/core/codec.ts";
 import {
   decodeDataCodewords,
+  decodeMetaTlv,
+  encodeMetaTlv,
+  extractExtensionFromFilename,
+  normalizeExtension,
   selectVersionAndEncodeData,
 } from "../src/core/dataEncoding.ts";
 import {
@@ -28,7 +32,14 @@ import {
   rsEncodeBlock,
 } from "../src/core/rs.ts";
 import { dataModuleCount, getRSSpec, gridSize } from "../src/core/spec.ts";
-import { CapacityError, ECLevel, Mode, ReedSolomonError } from "../src/core/types.ts";
+import {
+  CapacityError,
+  DecodeError,
+  ECLevel,
+  MetaTag,
+  Mode,
+  ReedSolomonError,
+} from "../src/core/types.ts";
 
 test("all 160 RS spec entries match 3x standard QR geometry", () => {
   for (let v = 1; v <= 40; v++) {
@@ -232,4 +243,78 @@ test("encode/decode matrix across V1, V7, V27, V40 and heavy Yellow-only noise",
   const res = await decodeMatrix(corrupted, mat.size);
   assert.equal(res.text, text);
   assert.ok(res.correctedErrors > 0);
+});
+
+test("Mode.META extension roundtrip, normalization, backward compat, and forward TLV skip", async () => {
+  const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47, ...Array.from({ length: 160 }, (_, i) => i & 0xff)]);
+
+  for (const compress of ["off", "on"] as const) {
+    const mat = await encodeMatrix(payload, {
+      ecLevel: ECLevel.M,
+      compress,
+      extension: "png",
+    });
+    const res = await decodeMatrix(mat.cmy, mat.size);
+    assert.deepEqual(res.data, payload);
+    assert.equal(res.extension, "png");
+    assert.ok(res.modes.includes(Mode.META));
+  }
+
+  // Empty or null extension emits no Mode.META and matches bit-for-bit
+  const matNone = await encodeMatrix(payload, { ecLevel: ECLevel.M, compress: "off" });
+  const matEmpty = await encodeMatrix(payload, {
+    ecLevel: ECLevel.M,
+    compress: "off",
+    extension: " . ",
+  });
+  assert.deepEqual(matNone.cmy, matEmpty.cmy);
+  const resNone = await decodeMatrix(matNone.cmy, matNone.size);
+  assert.equal(resNone.extension, null);
+  assert.ok(!resNone.modes.includes(Mode.META));
+
+  assert.equal(extractExtensionFromFilename("photo.PNG"), "png");
+  assert.equal(extractExtensionFromFilename("dir.v1/file"), null);
+  assert.equal(extractExtensionFromFilename(".env"), null);
+  assert.equal(normalizeExtension(" .TAR.GZ "), "tar.gz");
+
+  for (const bad of ["../etc", "a/b", "a\\b", "a\x00b", "a".repeat(65)]) {
+    assert.throws(() => normalizeExtension(bad));
+  }
+
+  // Forward extensibility: skip unknown tags 0x02 & 0x7f while reading 0x01 ("pdf")
+  const body = new Uint8Array([
+    0x02, 4, 0x74, 0x65, 0x73, 0x74,
+    MetaTag.EXTENSION, 3, 0x70, 0x64, 0x66,
+    0x7f, 2, 0xde, 0xad,
+  ]);
+  assert.equal(decodeMetaTlv(body), "pdf");
+  assert.deepEqual(
+    encodeMetaTlv("pdf"),
+    new Uint8Array([MetaTag.EXTENSION, 3, 0x70, 0x64, 0x66]),
+  );
+
+  // Full Mode.META + Mode.BYTE codeword stream with unknown TLV tags
+  const stream = new Uint8Array(60);
+  const bits: number[] = [];
+  const pushBits = (val: number, width: number): void => {
+    for (let i = width - 1; i >= 0; i--) bits.push((val >> i) & 1);
+  };
+  pushBits(Mode.META, 4);
+  pushBits(body.length, 8);
+  for (const b of body) pushBits(b, 8);
+  const bytePayload = new TextEncoder().encode("%PDF-test");
+  pushBits(Mode.BYTE, 4);
+  pushBits(bytePayload.length, 10);
+  for (const b of bytePayload) pushBits(b, 8);
+  pushBits(0, 4);
+  for (let i = 0; i < bits.length; i++) {
+    stream[i >> 3] |= bits[i] << (7 - (i & 7));
+  }
+  const decFuture = await decodeDataCodewords(stream, 1);
+  assert.deepEqual(decFuture.data, bytePayload);
+  assert.deepEqual(decFuture.modes, [Mode.META, Mode.BYTE]);
+  assert.equal(decFuture.extension, "pdf");
+
+  assert.throws(() => decodeMetaTlv(new Uint8Array([0x01])), DecodeError);
+  assert.throws(() => decodeMetaTlv(new Uint8Array([0x01, 5, 0x70, 0x64])), DecodeError);
 });

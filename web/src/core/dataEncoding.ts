@@ -10,8 +10,11 @@ import {
   type CompressMode,
   DecodeError,
   type ECLevel,
+  MetaTag,
   Mode,
 } from "./types.ts";
+
+const MAX_EXTENSION_BYTES = 64;
 
 export const ALPHANUMERIC_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
@@ -22,6 +25,81 @@ for (let i = 0; i < ALPHANUMERIC_CHARS.length; i++) {
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+export function normalizeExtension(extension: string | null | undefined): string | null {
+  if (extension === null || extension === undefined) return null;
+  const cleaned = extension.trim().replace(/^\.+/, "").toLowerCase();
+  if (cleaned.length === 0) return null;
+  if (cleaned.includes("/") || cleaned.includes("\\") || cleaned.includes("..")) {
+    throw new Error(`Invalid file extension: ${extension}`);
+  }
+  for (let i = 0; i < cleaned.length; i++) {
+    const code = cleaned.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new Error(`Control characters are not allowed in file extension: ${extension}`);
+    }
+  }
+  const encoded = utf8Encoder.encode(cleaned);
+  if (encoded.length > MAX_EXTENSION_BYTES) {
+    throw new Error(`File extension exceeds ${MAX_EXTENSION_BYTES} UTF-8 bytes: ${extension}`);
+  }
+  return cleaned;
+}
+
+export function extractExtensionFromFilename(filename: string): string | null {
+  const lastSlash = Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\"));
+  const base = lastSlash >= 0 ? filename.slice(lastSlash + 1) : filename;
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx >= base.length - 1) {
+    return null;
+  }
+  return normalizeExtension(base.slice(dotIdx + 1));
+}
+
+export function encodeMetaTlv(extension: string | null | undefined): Uint8Array {
+  const ext = normalizeExtension(extension);
+  if (ext === null) {
+    return new Uint8Array(0);
+  }
+  const extBytes = utf8Encoder.encode(ext);
+  const out = new Uint8Array(2 + extBytes.length);
+  out[0] = MetaTag.EXTENSION;
+  out[1] = extBytes.length;
+  out.set(extBytes, 2);
+  return out;
+}
+
+export function decodeMetaTlv(body: Uint8Array): string | null {
+  let pos = 0;
+  let extension: string | null = null;
+  while (pos < body.length) {
+    if (pos + 2 > body.length) {
+      throw new DecodeError("Truncated META TLV entry");
+    }
+    const tag = body[pos];
+    const valLen = body[pos + 1];
+    pos += 2;
+    if (pos + valLen > body.length) {
+      throw new DecodeError("Truncated META TLV entry");
+    }
+    const valBytes = body.subarray(pos, pos + valLen);
+    pos += valLen;
+    if (tag === MetaTag.EXTENSION) {
+      let rawExt: string;
+      try {
+        rawExt = utf8Decoder.decode(valBytes);
+      } catch {
+        throw new DecodeError("Invalid UTF-8 in META extension tag");
+      }
+      try {
+        extension = normalizeExtension(rawExt);
+      } catch (err) {
+        throw new DecodeError((err as Error).message);
+      }
+    }
+  }
+  return extension;
+}
 let sjisDecoder: TextDecoder | null = null;
 let charToKanji13Map: Map<string, number> | null = null;
 
@@ -405,7 +483,7 @@ function segmentBitCost(seg: Segment, version: number): number {
     const r = n % 2;
     return hdr + 11 * q + (r === 1 ? 6 : 0);
   }
-  if (seg.mode === Mode.BYTE || seg.mode === Mode.ZLIB) {
+  if (seg.mode === Mode.BYTE || seg.mode === Mode.ZLIB || seg.mode === Mode.META) {
     return hdr + 8 * (seg.data as Uint8Array).length;
   }
   if (seg.mode === Mode.KANJI) {
@@ -445,8 +523,11 @@ function writeSegment(writer: BitWriter, seg: Segment, version: number): void {
     if (i < s.length) {
       writer.writeBits(ALNUM_INDEX.get(s[i])!, 6);
     }
-  } else if (seg.mode === Mode.BYTE || seg.mode === Mode.ZLIB) {
+  } else if (seg.mode === Mode.BYTE || seg.mode === Mode.ZLIB || seg.mode === Mode.META) {
     const bytes = seg.data as Uint8Array;
+    if (bytes.length >= 1 << cciW) {
+      throw new Error(`Segment length ${bytes.length} exceeds ${cciW}-bit CCI`);
+    }
     writer.writeBits(bytes.length, cciW);
     for (let i = 0; i < bytes.length; i++) {
       writer.writeBits(bytes[i], 8);
@@ -470,13 +551,26 @@ export async function buildSegmentsForGroup(
   data: string | Uint8Array,
   repVersion: number,
   compress: CompressMode = "auto",
+  extension: string | null = null,
 ): Promise<{ readonly segments: Segment[]; readonly bitLength: number }> {
+  const metaBytes = encodeMetaTlv(extension);
+  const prefixSegs: Segment[] = [];
+  let prefixBits = 0;
+  if (metaBytes.length > 0) {
+    const metaSeg: Segment = { mode: Mode.META, data: metaBytes };
+    prefixSegs.push(metaSeg);
+    prefixBits = segmentBitCost(metaSeg, repVersion);
+  }
+
   const rawBytes = typeof data === "string" ? utf8Encoder.encode(data) : data;
 
   if (compress === "on") {
     const compressed = await zlibCompress(rawBytes);
     const seg: Segment = { mode: Mode.ZLIB, data: compressed };
-    return { segments: [seg], bitLength: segmentBitCost(seg, repVersion) };
+    return {
+      segments: [...prefixSegs, seg],
+      bitLength: prefixBits + segmentBitCost(seg, repVersion),
+    };
   }
 
   let uncompSegs: Segment[];
@@ -492,16 +586,25 @@ export async function buildSegmentsForGroup(
   }
 
   if (compress === "off") {
-    return { segments: uncompSegs, bitLength: uncompBits };
+    return {
+      segments: [...prefixSegs, ...uncompSegs],
+      bitLength: prefixBits + uncompBits,
+    };
   }
 
   const compressed = await zlibCompress(rawBytes);
   const zSeg: Segment = { mode: Mode.ZLIB, data: compressed };
   const zBits = segmentBitCost(zSeg, repVersion);
   if (zBits < uncompBits) {
-    return { segments: [zSeg], bitLength: zBits };
+    return {
+      segments: [...prefixSegs, zSeg],
+      bitLength: prefixBits + zBits,
+    };
   }
-  return { segments: uncompSegs, bitLength: uncompBits };
+  return {
+    segments: [...prefixSegs, ...uncompSegs],
+    bitLength: prefixBits + uncompBits,
+  };
 }
 
 export async function selectVersionAndEncodeData(
@@ -509,6 +612,7 @@ export async function selectVersionAndEncodeData(
   ecLevel: ECLevel,
   version: number | null = null,
   compress: CompressMode = "auto",
+  extension: string | null = null,
 ): Promise<{
   readonly version: number;
   readonly codewords: Uint8Array;
@@ -519,7 +623,12 @@ export async function selectVersionAndEncodeData(
     if (version < MIN_VERSION || version > MAX_VERSION) {
       throw new Error(`Version must be in 1..40, got ${version}`);
     }
-    const { segments, bitLength } = await buildSegmentsForGroup(data, version, compress);
+    const { segments, bitLength } = await buildSegmentsForGroup(
+      data,
+      version,
+      compress,
+      extension,
+    );
     const spec = getRSSpec(version, ecLevel);
     if (bitLength > spec.totalDataCodewords * 8) {
       throw new CapacityError(
@@ -543,7 +652,7 @@ export async function selectVersionAndEncodeData(
     const grp = versionGroup(v);
     let cached = groupCache.get(grp);
     if (!cached) {
-      cached = await buildSegmentsForGroup(data, v, compress);
+      cached = await buildSegmentsForGroup(data, v, compress, extension);
       groupCache.set(grp, cached);
     }
     const spec = getRSSpec(v, ecLevel);
@@ -573,11 +682,13 @@ export async function decodeDataCodewords(
   readonly data: Uint8Array;
   readonly modes: readonly Mode[];
   readonly compressed: boolean;
+  readonly extension: string | null;
 }> {
   const reader = new BitReader(dataCodewords);
   const chunks: Uint8Array[] = [];
   const modes: Mode[] = [];
   let compressed = false;
+  let extension: string | null = null;
 
   while (reader.remaining >= 4) {
     const modeVal = reader.readBits(4);
@@ -588,7 +699,8 @@ export async function decodeDataCodewords(
       modeVal !== Mode.ALPHANUMERIC &&
       modeVal !== Mode.BYTE &&
       modeVal !== Mode.KANJI &&
-      modeVal !== Mode.ZLIB
+      modeVal !== Mode.ZLIB &&
+      modeVal !== Mode.META
     ) {
       throw new DecodeError(`Unknown mode indicator 0b${modeVal.toString(2).padStart(4, "0")}`);
     }
@@ -653,6 +765,11 @@ export async function decodeDataCodewords(
       compressed = true;
       const compBytes = reader.readBytes(count);
       chunks.push(await zlibDecompress(compBytes));
+    } else if (mode === Mode.META) {
+      const ext = decodeMetaTlv(reader.readBytes(count));
+      if (ext !== null) {
+        extension = ext;
+      }
     }
   }
 
@@ -665,7 +782,7 @@ export async function decodeDataCodewords(
     off += ch.length;
   }
 
-  return { data: result, modes, compressed };
+  return { data: result, modes, compressed, extension };
 }
 
 export function tryDecodeUtf8(data: Uint8Array): string | null {

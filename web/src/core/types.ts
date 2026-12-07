@@ -57,9 +57,16 @@ export const Mode = {
   BYTE: 0b0100,
   KANJI: 0b1000,
   ZLIB: 0b1001,
+  META: 0b1010,
 } as const;
 
 export type Mode = (typeof Mode)[keyof typeof Mode];
+
+export const MetaTag = {
+  EXTENSION: 0x01,
+} as const;
+
+export type MetaTag = (typeof MetaTag)[keyof typeof MetaTag];
 
 export function modeName(mode: Mode): string {
   switch (mode) {
@@ -75,6 +82,8 @@ export function modeName(mode: Mode): string {
       return "KANJI";
     case Mode.ZLIB:
       return "ZLIB";
+    case Mode.META:
+      return "META";
   }
 }
 
@@ -97,6 +106,7 @@ export interface DecodeResult {
   readonly compressed: boolean;
   readonly correctedErrors: number;
   readonly formatBitErrors: number;
+  readonly extension: string | null;
 }
 
 export type CompressMode = "auto" | "on" | "off";

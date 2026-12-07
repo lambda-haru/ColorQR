@@ -33,6 +33,7 @@ export interface EncodeOptions {
   readonly version?: number | null;
   readonly compress?: CompressMode;
   readonly masks?: readonly [number, number, number] | null;
+  readonly extension?: string | null;
 }
 
 export async function encodeMatrix(
@@ -43,12 +44,13 @@ export async function encodeMatrix(
   const version = options.version ?? null;
   const compress = options.compress ?? "auto";
   const masks = options.masks ?? null;
+  const extension = options.extension ?? null;
 
   if (masks !== null && (masks.length !== 3 || masks.some((m) => m < 0 || m > 7))) {
     throw new Error(`masks must be a 3-tuple of ints in 0..7, got ${String(masks)}`);
   }
 
-  const encoded = await selectVersionAndEncodeData(data, ecLevel, version, compress);
+  const encoded = await selectVersionAndEncodeData(data, ecLevel, version, compress, extension);
   const spec = getRSSpec(encoded.version, ecLevel);
   const codewords = rsEncodeAndInterleave(encoded.codewords, spec);
 
@@ -108,7 +110,7 @@ export async function decodeMatrix(cmyGrid: Uint8Array, size: number): Promise<D
 
   const codewords = unpackCmyBitsToCodewords(unmaskedBits, spec.totalCodewords);
   const { data: dataCw, correctedErrors } = rsDeinterleaveAndDecode(codewords, spec);
-  const { data, modes, compressed } = await decodeDataCodewords(dataCw, version);
+  const { data, modes, compressed, extension } = await decodeDataCodewords(dataCw, version);
 
   return {
     data,
@@ -120,6 +122,7 @@ export async function decodeMatrix(cmyGrid: Uint8Array, size: number): Promise<D
     compressed,
     correctedErrors,
     formatBitErrors: totalBitErrors,
+    extension,
   };
 }
 

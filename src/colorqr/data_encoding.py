@@ -3,10 +3,72 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 import zlib
 
 from colorqr.spec import MAX_VERSION, MIN_VERSION, cci_bits, get_rs_spec, version_group
-from colorqr.types import CapacityError, DecodeError, ECLevel, Mode
+from colorqr.types import CapacityError, DecodeError, ECLevel, MetaTag, Mode
+
+MAX_EXTENSION_BYTES = 64
+
+
+def normalize_extension(extension: str | None) -> str | None:
+    """Normalize a file extension (lowercase, no leading dot) or return None if empty."""
+    if extension is None:
+        return None
+    cleaned = extension.strip().lstrip(".").lower()
+    if not cleaned:
+        return None
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise ValueError(f"Invalid file extension: {extension!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"Control characters are not allowed in file extension: {extension!r}")
+    if len(cleaned.encode("utf-8")) > MAX_EXTENSION_BYTES:
+        raise ValueError(
+            f"File extension exceeds {MAX_EXTENSION_BYTES} UTF-8 bytes: {extension!r}"
+        )
+    return cleaned
+
+
+def extract_extension_from_filename(filename: str) -> str | None:
+    """Extract normalized extension from a filename or path, returning None for empty/dotfiles."""
+    return normalize_extension(Path(filename).suffix)
+
+
+def encode_meta_tlv(extension: str | None) -> bytes:
+    """Encode optional metadata into a Mode.META TLV body."""
+    ext = normalize_extension(extension)
+    if ext is None:
+        return b""
+    ext_bytes = ext.encode("utf-8")
+    return bytes([int(MetaTag.EXTENSION), len(ext_bytes)]) + ext_bytes
+
+
+def decode_meta_tlv(body: bytes) -> str | None:
+    """Decode a Mode.META TLV body into an optional normalized extension, skipping unknown tags."""
+    pos = 0
+    n = len(body)
+    extension: str | None = None
+    while pos < n:
+        if pos + 2 > n:
+            raise DecodeError("Truncated META TLV entry")
+        tag = body[pos]
+        val_len = body[pos + 1]
+        pos += 2
+        if pos + val_len > n:
+            raise DecodeError("Truncated META TLV entry")
+        val_bytes = body[pos : pos + val_len]
+        pos += val_len
+        if tag == int(MetaTag.EXTENSION):
+            try:
+                raw_ext = val_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DecodeError("Invalid UTF-8 in META extension tag") from exc
+            try:
+                extension = normalize_extension(raw_ext)
+            except ValueError as exc:
+                raise DecodeError(str(exc)) from exc
+    return extension
 
 ALPHANUMERIC_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
 _ALNUM_INDEX: dict[str, int] = {ch: idx for idx, ch in enumerate(ALPHANUMERIC_CHARS)}
@@ -313,7 +375,7 @@ def _segment_bit_cost(seg: Segment, version: int) -> int:
         n = len(seg.data)
         q, r = divmod(n, 2)
         return hdr + 11 * q + (6 if r == 1 else 0)
-    if seg.mode in (Mode.BYTE, Mode.ZLIB):
+    if seg.mode in (Mode.BYTE, Mode.ZLIB, Mode.META):
         assert isinstance(seg.data, (bytes, bytearray))
         return hdr + 8 * len(seg.data)
     if seg.mode == Mode.KANJI:
@@ -348,8 +410,12 @@ def _write_segment(writer: _BitWriter, seg: Segment, version: int) -> None:
             i += 2
         if i < n:
             writer.write_bits(_ALNUM_INDEX[seg.data[i]], 6)
-    elif seg.mode in (Mode.BYTE, Mode.ZLIB):
+    elif seg.mode in (Mode.BYTE, Mode.ZLIB, Mode.META):
         assert isinstance(seg.data, (bytes, bytearray))
+        if len(seg.data) >= (1 << cci_w):
+            raise ValueError(
+                f"Segment length {len(seg.data)} exceeds {cci_w}-bit CCI for {seg.mode.name}"
+            )
         writer.write_bits(len(seg.data), cci_w)
         for b in seg.data:
             writer.write_bits(b, 8)
@@ -369,17 +435,27 @@ def build_segments_for_group(
     data: str | bytes,
     rep_version: int,
     compress: str = "auto",
+    *,
+    extension: str | None = None,
 ) -> tuple[list[Segment], int]:
     """Select optimal segments (uncompressed vs zlib) for a version group."""
     if compress not in ("auto", "on", "off"):
         raise ValueError(f"Invalid compress option: {compress!r} (expected auto, on, off)")
+
+    meta_bytes = encode_meta_tlv(extension)
+    prefix_segs: list[Segment] = []
+    prefix_bits = 0
+    if meta_bytes:
+        meta_seg = Segment(Mode.META, meta_bytes)
+        prefix_segs.append(meta_seg)
+        prefix_bits = _segment_bit_cost(meta_seg, rep_version)
 
     raw_bytes = data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
     if compress == "on":
         compressed = zlib.compress(raw_bytes, level=9)
         seg = Segment(Mode.ZLIB, compressed)
-        return [seg], _segment_bit_cost(seg, rep_version)
+        return prefix_segs + [seg], prefix_bits + _segment_bit_cost(seg, rep_version)
 
     if isinstance(data, str):
         uncomp_segs, uncomp_bits = optimal_segment_str(data, rep_version)
@@ -389,15 +465,15 @@ def build_segments_for_group(
         uncomp_bits = _segment_bit_cost(seg, rep_version)
 
     if compress == "off":
-        return uncomp_segs, uncomp_bits
+        return prefix_segs + uncomp_segs, prefix_bits + uncomp_bits
 
     # compress == "auto": compare exact bit lengths
     compressed = zlib.compress(raw_bytes, level=9)
     zlib_seg = Segment(Mode.ZLIB, compressed)
     zlib_bits = _segment_bit_cost(zlib_seg, rep_version)
     if zlib_bits < uncomp_bits:
-        return [zlib_seg], zlib_bits
-    return uncomp_segs, uncomp_bits
+        return prefix_segs + [zlib_seg], prefix_bits + zlib_bits
+    return prefix_segs + uncomp_segs, prefix_bits + uncomp_bits
 
 
 def select_version_and_encode_data(
@@ -405,6 +481,8 @@ def select_version_and_encode_data(
     ec_level: ECLevel,
     version: int | None = None,
     compress: str = "auto",
+    *,
+    extension: str | None = None,
 ) -> tuple[int, bytes, tuple[Mode, ...], bool]:
     """Select version (if None) and encode payload into padded RS data codewords.
 
@@ -414,7 +492,9 @@ def select_version_and_encode_data(
     if version is not None:
         if not (MIN_VERSION <= version <= MAX_VERSION):
             raise ValueError(f"Version must be in 1..40, got {version}")
-        segs, bit_len = build_segments_for_group(data, version, compress=compress)
+        segs, bit_len = build_segments_for_group(
+            data, version, compress=compress, extension=extension
+        )
         spec = get_rs_spec(version, ec_level)
         if bit_len > spec.total_data_codewords * 8:
             raise CapacityError(
@@ -433,7 +513,9 @@ def select_version_and_encode_data(
     for v in range(MIN_VERSION, MAX_VERSION + 1):
         grp = version_group(v)
         if grp not in group_cache:
-            group_cache[grp] = build_segments_for_group(data, v, compress=compress)
+            group_cache[grp] = build_segments_for_group(
+                data, v, compress=compress, extension=extension
+            )
         segs, bit_len = group_cache[grp]
         spec = get_rs_spec(v, ec_level)
         if bit_len <= spec.total_data_codewords * 8:
@@ -450,14 +532,15 @@ def select_version_and_encode_data(
     )
 
 
-def decode_data_codewords(
+def decode_data_codewords_with_meta(
     data_codewords: bytes, version: int
-) -> tuple[bytes, tuple[Mode, ...], bool]:
-    """Decode padded data codewords back into (raw_bytes, modes_used, compressed_flag)."""
+) -> tuple[bytes, tuple[Mode, ...], bool, str | None]:
+    """Decode padded data codewords back into (raw_bytes, modes_used, compressed_flag, extension)."""
     reader = _BitReader(data_codewords)
     out = bytearray()
     modes: list[Mode] = []
     compressed = False
+    extension: str | None = None
 
     while reader.remaining >= 4:
         mode_val = reader.read_bits(4)
@@ -521,7 +604,20 @@ def decode_data_codewords(
             except zlib.error as exc:
                 raise DecodeError("Corrupt zlib compressed payload") from exc
 
+        elif mode == Mode.META:
+            ext = decode_meta_tlv(reader.read_bytes(count))
+            if ext is not None:
+                extension = ext
+
         else:
             raise DecodeError(f"Unsupported mode {mode}")
 
-    return bytes(out), tuple(modes), compressed
+    return bytes(out), tuple(modes), compressed, extension
+
+
+def decode_data_codewords(
+    data_codewords: bytes, version: int
+) -> tuple[bytes, tuple[Mode, ...], bool]:
+    """Decode padded data codewords back into (raw_bytes, modes_used, compressed_flag)."""
+    raw_bytes, modes, compressed, _ = decode_data_codewords_with_meta(data_codewords, version)
+    return raw_bytes, modes, compressed

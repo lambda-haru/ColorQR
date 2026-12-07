@@ -55,6 +55,17 @@ class Mode(IntEnum):
     BYTE = 0b0100
     KANJI = 0b1000
     ZLIB = 0b1001
+    META = 0b1010
+
+
+class MetaTag(IntEnum):
+    """TLV metadata tags stored inside Mode.META segments.
+
+    Reserved future tags include 0x02 (filename) and 0x03 (MIME type).
+    Decoders skip unrecognized tags cleanly so newer tags remain forward-compatible.
+    """
+
+    EXTENSION = 0x01
 
 
 @dataclass(frozen=True)
@@ -96,6 +107,7 @@ class DecodeResult:
     compressed: bool
     corrected_errors: int
     format_bit_errors: int
+    extension: str | None = None
 
     @property
     def text(self) -> str | None:

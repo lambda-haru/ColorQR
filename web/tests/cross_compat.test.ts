@@ -108,22 +108,24 @@ print(json.dumps({"size": m.size, "cmy_b64": base64.b64encode(m.cmy.tobytes()).d
   assert.equal(tsDecoded.compressed, true);
 });
 
-test("TypeScript vision pipeline decodes existing V27 2,032-char src/test_v2.png identically to Python", async () => {
+test("TypeScript vision pipeline decodes Python-generated V27 2,032-char PNG identically to Python", async () => {
   const data = runPythonJson(`
 import json, base64
-from PIL import Image
-from colorqr import decode_image
+from colorqr import decode_image, encode_to_png
 
-py_res = decode_image("src/test_v2.png")
-img = Image.open("src/test_v2.png").convert("RGBA")
+text = ("ColorQR V27 日本語クロス互換テスト0123456789 " * 64)[:2032]
+img = encode_to_png(text, ec_level="M", version=27, compress="off", module_size=10, quiet_zone=4)
+py_res = decode_image(img)
+assert py_res.extension is None
+rgba_img = img.convert("RGBA")
 print(json.dumps({
   "expected_text": py_res.text,
   "expected_version": py_res.version,
   "expected_ec": py_res.ec_level.value,
   "expected_masks": list(py_res.masks),
-  "width": img.width,
-  "height": img.height,
-  "rgba_b64": base64.b64encode(img.tobytes()).decode("ascii"),
+  "width": rgba_img.width,
+  "height": rgba_img.height,
+  "rgba_b64": base64.b64encode(rgba_img.tobytes()).decode("ascii"),
 }))
 `) as {
     expected_text: string;
@@ -137,9 +139,89 @@ print(json.dumps({
 
   const rgba = new Uint8ClampedArray(Buffer.from(data.rgba_b64, "base64"));
   const scan = await scanRgbaFrame(rgba, data.width, data.height);
-  assert.ok(scan !== null, "Expected scanRgbaFrame to decode src/test_v2.png");
+  assert.ok(scan !== null, "Expected scanRgbaFrame to decode V27 PNG");
   assert.equal(scan.result.text, data.expected_text);
   assert.equal(scan.result.version, data.expected_version);
   assert.equal(scan.result.ecLevel, data.expected_ec);
+  assert.equal(scan.result.extension, null);
   assert.deepEqual(Array.from(scan.result.masks), data.expected_masks);
+});
+
+test("Python and TypeScript cross-decode Mode.META extension metadata identically", async () => {
+  const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47, ...Array.from({ length: 120 }, (_, i) => (i * 3) & 0xff)]);
+  const payloadB64 = Buffer.from(payload).toString("base64");
+
+  // Exact bit-for-bit matrix parity for uncompressed encode with extension="png"
+  const pyEncOff = runPythonJson(
+    `
+import json, sys, base64
+from colorqr import encode_matrix
+raw = base64.b64decode(sys.argv[1])
+m = encode_matrix(raw, ec_level="M", compress="off", extension="png")
+print(json.dumps({
+  "version": m.version,
+  "size": m.size,
+  "masks": list(m.masks),
+  "cmy_b64": base64.b64encode(m.cmy.tobytes()).decode("ascii"),
+}))
+`,
+    [payloadB64],
+  ) as { version: number; size: number; masks: number[]; cmy_b64: string };
+
+  const tsMatOff = await encodeMatrix(payload, {
+    ecLevel: ECLevel.M,
+    compress: "off",
+    extension: "png",
+  });
+  assert.equal(tsMatOff.version, pyEncOff.version);
+  assert.equal(tsMatOff.size, pyEncOff.size);
+  assert.deepEqual(Array.from(tsMatOff.masks), pyEncOff.masks);
+  assert.deepEqual(tsMatOff.cmy, new Uint8Array(Buffer.from(pyEncOff.cmy_b64, "base64")));
+
+  // Bidirectional decode for both compress="off" and compress="on" with extension="png"
+  for (const compress of ["off", "on"] as const) {
+    const tsMat = await encodeMatrix(payload, {
+      ecLevel: ECLevel.M,
+      compress,
+      extension: "png",
+    });
+    const tsCmyB64 = Buffer.from(tsMat.cmy).toString("base64");
+    const pyDec = runPythonJson(
+      `
+import json, sys, base64
+import numpy as np
+from colorqr import decode_matrix
+n = int(sys.argv[1])
+arr = np.frombuffer(base64.b64decode(sys.argv[2]), dtype=np.uint8).reshape((n, n, 3))
+res = decode_matrix(arr)
+print(json.dumps({
+  "data_b64": base64.b64encode(res.data).decode("ascii"),
+  "extension": res.extension,
+  "compressed": res.compressed,
+}))
+`,
+      [String(tsMat.size), tsCmyB64],
+    ) as { data_b64: string; extension: string | null; compressed: boolean };
+    assert.deepEqual(new Uint8Array(Buffer.from(pyDec.data_b64, "base64")), payload);
+    assert.equal(pyDec.extension, "png");
+    assert.equal(pyDec.compressed, compress === "on");
+
+    const pyEnc = runPythonJson(
+      `
+import json, sys, base64
+from colorqr import encode_matrix
+raw = base64.b64decode(sys.argv[1])
+m = encode_matrix(raw, ec_level="M", compress=sys.argv[2], extension="png")
+print(json.dumps({"size": m.size, "cmy_b64": base64.b64encode(m.cmy.tobytes()).decode("ascii")}))
+`,
+      [payloadB64, compress],
+    ) as { size: number; cmy_b64: string };
+    const tsDec = await decodeMatrix(
+      new Uint8Array(Buffer.from(pyEnc.cmy_b64, "base64")),
+      pyEnc.size,
+    );
+    assert.deepEqual(tsDec.data, payload);
+    assert.equal(tsDec.extension, "png");
+    assert.equal(tsDec.compressed, compress === "on");
+  }
 });

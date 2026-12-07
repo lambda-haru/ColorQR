@@ -25,6 +25,7 @@ from colorqr.types import (
     DecodeResult,
     ECLevel,
     FormatError,
+    MetaTag,
     Mode,
     ReedSolomonError,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "DecodeResult",
     "ECLevel",
     "FormatError",
+    "MetaTag",
     "Mode",
     "ReedSolomonError",
     "StandardQRResult",

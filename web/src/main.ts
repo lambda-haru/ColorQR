@@ -1,5 +1,9 @@
 import "./style.css";
 import { encodeMatrix, matrixToRgba } from "./core/codec.ts";
+import {
+  extractExtensionFromFilename,
+  normalizeExtension,
+} from "./core/dataEncoding.ts";
 import { type CompressMode, type DecodeResult, ECLevel } from "./core/types.ts";
 import type { Point2D } from "./vision/homography.ts";
 import { scanRgbaFrame } from "./vision/pipeline.ts";
@@ -307,9 +311,75 @@ function drawOverlay(): void {
   }
 }
 
+const EXTENSION_MIME_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  svg: "image/svg+xml",
+  pdf: "application/pdf",
+  txt: "text/plain;charset=utf-8",
+  json: "application/json;charset=utf-8",
+  csv: "text/csv;charset=utf-8",
+  html: "text/html;charset=utf-8",
+  xml: "application/xml",
+  zip: "application/zip",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  mp4: "video/mp4",
+};
+
+function mimeTypeForExtension(ext: string | null): string {
+  if (!ext) return "application/octet-stream";
+  return EXTENSION_MIME_TYPES[ext] ?? "application/octet-stream";
+}
+
+function sanitizeDownloadExtension(ext: string | null): string | null {
+  if (!ext) return null;
+  try {
+    const norm = normalizeExtension(ext);
+    const cleaned = norm ? norm.replace(/[^a-z0-9._-]/g, "") : "";
+    return cleaned.length > 0 ? cleaned : null;
+  } catch {
+    return null;
+  }
+}
+
+function downloadDecodeResult(res: DecodeResult): string {
+  const copy = new Uint8Array(res.data.byteLength);
+  copy.set(res.data);
+  const safeExt = sanitizeDownloadExtension(res.extension);
+  const mime =
+    safeExt !== null
+      ? mimeTypeForExtension(safeExt)
+      : res.text !== null
+        ? "text/plain;charset=utf-8"
+        : "application/octet-stream";
+  const filename =
+    safeExt !== null
+      ? `colorqr-decoded.${safeExt}`
+      : res.text !== null
+        ? "colorqr-decoded.txt"
+        : "colorqr-decoded.bin";
+  const blob = new Blob([copy], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
+}
+
 function showResult(res: DecodeResult): void {
   lastDecodeResult = res;
-  resultMeta.textContent = `V${res.version} · EC:${res.ecLevel} · ${res.data.length}B`;
+  const safeExt = sanitizeDownloadExtension(res.extension);
+  const extBadge = safeExt !== null ? ` · .${safeExt}` : "";
+  resultMeta.textContent = `V${res.version} · EC:${res.ecLevel} · ${res.data.length}B${extBadge}`;
   if (res.text !== null) {
     resultBody.textContent = res.text;
     const trimmed = res.text.trim();
@@ -323,12 +393,19 @@ function showResult(res: DecodeResult): void {
     const previewHex = Array.from(res.data.slice(0, 64))
       .map((b) => b.toString(16).padStart(2, "0"))
       .join(" ");
-    resultBody.textContent = `<バイナリデータ ${res.data.length} バイト>\n${previewHex}${res.data.length > 64 ? " ..." : ""}`;
+    const extLabel = safeExt !== null ? ` (.${safeExt})` : "";
+    resultBody.textContent = `<バイナリデータ${extLabel} ${res.data.length} バイト>\n${previewHex}${res.data.length > 64 ? " ..." : ""}`;
     btnOpenUrl.classList.add("hidden");
   }
+  btnSaveBin.textContent = safeExt !== null ? `保存 (.${safeExt})` : "保存";
   resultCard.classList.remove("hidden");
   btnResume.classList.toggle("hidden", !mediaStream);
-  setScanStatus("読み取りに成功しました");
+  if (safeExt !== null) {
+    const filename = downloadDecodeResult(res);
+    setScanStatus(`${filename} のダウンロードを開始しました（開始しない場合は「保存」を押してください）`);
+  } else {
+    setScanStatus("読み取りに成功しました");
+  }
   if (navigator.vibrate) {
     navigator.vibrate(40);
   }
@@ -494,15 +571,7 @@ btnCopy.addEventListener("click", async () => {
 
 btnSaveBin.addEventListener("click", () => {
   if (!lastDecodeResult) return;
-  const copy = new Uint8Array(lastDecodeResult.data.byteLength);
-  copy.set(lastDecodeResult.data);
-  const blob = new Blob([copy], { type: "application/octet-stream" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = lastDecodeResult.text !== null ? "colorqr-decoded.txt" : "colorqr-decoded.bin";
-  a.click();
-  URL.revokeObjectURL(url);
+  downloadDecodeResult(lastDecodeResult);
 });
 
 scanFileInput.addEventListener("change", async () => {
@@ -545,6 +614,7 @@ scanFileInput.addEventListener("change", async () => {
 // Generator
 // ---------------------------------------------------------------------------
 let customFileBytes: Uint8Array | null = null;
+let customFileExtension: string | null = null;
 let genTimer = 0;
 let lastGeneratedPngData: {
   readonly rgba: Uint8ClampedArray;
@@ -572,7 +642,11 @@ async function updateGenerator(): Promise<void> {
   const payload: string | Uint8Array = customFileBytes ?? genText.value;
 
   try {
-    const matrix = await encodeMatrix(payload, { ecLevel, compress });
+    const matrix = await encodeMatrix(payload, {
+      ecLevel,
+      compress,
+      extension: customFileExtension,
+    });
     const moduleSize = matrix.size > 90 ? 6 : 10;
     const rendered = matrixToRgba(matrix, moduleSize, 4);
     lastGeneratedPngData = rendered;
@@ -590,7 +664,8 @@ async function updateGenerator(): Promise<void> {
     previewBox.classList.remove("is-empty");
     qrPreview.classList.remove("hidden");
     genPlaceholder.classList.add("hidden");
-    genMeta.textContent = `V${matrix.version} · ${matrix.size}×${matrix.size} · EC:${matrix.ecLevel}`;
+    const extMeta = customFileExtension !== null ? ` · .${customFileExtension}` : "";
+    genMeta.textContent = `V${matrix.version} · ${matrix.size}×${matrix.size} · EC:${matrix.ecLevel}${extMeta}`;
     btnDownloadPng.disabled = false;
   } catch (err) {
     lastGeneratedPngData = null;
@@ -613,6 +688,7 @@ function scheduleGenerator(): void {
 
 genText.addEventListener("input", () => {
   customFileBytes = null;
+  customFileExtension = null;
   btnClearFile.classList.add("hidden");
   scheduleGenerator();
 });
@@ -625,6 +701,7 @@ genFileInput.addEventListener("change", async () => {
   if (!file) return;
   const buf = await file.arrayBuffer();
   customFileBytes = new Uint8Array(buf);
+  customFileExtension = extractExtensionFromFilename(file.name);
   genText.disabled = true;
   genText.placeholder = `ファイル選択中: ${file.name} (${file.size} bytes)`;
   btnClearFile.classList.remove("hidden");
@@ -633,6 +710,7 @@ genFileInput.addEventListener("change", async () => {
 
 btnClearFile.addEventListener("click", () => {
   customFileBytes = null;
+  customFileExtension = null;
   genText.disabled = false;
   genText.placeholder = "URLやテキストを入力...";
   btnClearFile.classList.add("hidden");
