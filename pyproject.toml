@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "colorqr"
 version = "0.1.0"
 description = "3-bit per module MCY Color QR code encoder and decoder"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",

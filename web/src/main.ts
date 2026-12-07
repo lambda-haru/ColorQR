@@ -111,6 +111,11 @@ app.innerHTML = `
       <button type="button" id="btn-download-png" class="btn btn-primary">PNGを保存</button>
     </div>
   </section>
+
+  <footer class="app-footer">
+    <p>ColorQR — MIT License</p>
+    <p>QRコードは株式会社デンソーウェーブの登録商標です。</p>
+  </footer>
 `;
 
 // Elements
