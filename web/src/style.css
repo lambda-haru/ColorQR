@@ -317,6 +317,17 @@ textarea {
   min-height: 220px;
 }
 
+.preview-box.is-empty {
+  background: var(--surface);
+  border: 1px dashed var(--border);
+}
+
+.preview-placeholder {
+  color: var(--muted);
+  font-size: 0.88rem;
+  text-align: center;
+}
+
 #qr-preview {
   max-width: 100%;
   height: auto;

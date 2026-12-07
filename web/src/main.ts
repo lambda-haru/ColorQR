@@ -71,7 +71,7 @@ app.innerHTML = `
   <section id="panel-generate" class="panel">
     <div class="field">
       <label for="gen-text">格納するテキスト</label>
-      <textarea id="gen-text" placeholder="URLやテキストを入力...">https://example.com / ColorQR 日本語テスト</textarea>
+      <textarea id="gen-text" placeholder="URLやテキストを入力..."></textarea>
     </div>
 
     <div class="controls-row">
@@ -102,8 +102,9 @@ app.innerHTML = `
 
     <div id="gen-status" class="status-line"></div>
 
-    <div class="preview-box">
-      <canvas id="qr-preview"></canvas>
+    <div id="preview-box" class="preview-box is-empty">
+      <canvas id="qr-preview" class="hidden"></canvas>
+      <span id="gen-placeholder" class="preview-placeholder">テキストを入力またはファイルを選択すると生成されます</span>
     </div>
 
     <div class="controls-row">
@@ -145,7 +146,9 @@ const btnClearFile = document.querySelector<HTMLButtonElement>("#btn-clear-file"
 const genEc = document.querySelector<HTMLSelectElement>("#gen-ec")!;
 const genCompress = document.querySelector<HTMLSelectElement>("#gen-compress")!;
 const genStatus = document.querySelector<HTMLDivElement>("#gen-status")!;
+const previewBox = document.querySelector<HTMLDivElement>("#preview-box")!;
 const qrPreview = document.querySelector<HTMLCanvasElement>("#qr-preview")!;
+const genPlaceholder = document.querySelector<HTMLSpanElement>("#gen-placeholder")!;
 const genMeta = document.querySelector<HTMLSpanElement>("#gen-meta")!;
 const btnDownloadPng = document.querySelector<HTMLButtonElement>("#btn-download-png")!;
 
@@ -550,12 +553,23 @@ let lastGeneratedPngData: {
 } | null = null;
 
 async function updateGenerator(): Promise<void> {
-  const payload: string | Uint8Array = customFileBytes ?? genText.value;
   const ecLevel = genEc.value as ECLevel;
   const compress = genCompress.value as CompressMode;
 
   genStatus.textContent = "";
   genStatus.classList.remove("error");
+
+  if (customFileBytes === null && genText.value.length === 0) {
+    lastGeneratedPngData = null;
+    btnDownloadPng.disabled = true;
+    genMeta.textContent = "";
+    previewBox.classList.add("is-empty");
+    qrPreview.classList.add("hidden");
+    genPlaceholder.classList.remove("hidden");
+    return;
+  }
+
+  const payload: string | Uint8Array = customFileBytes ?? genText.value;
 
   try {
     const matrix = await encodeMatrix(payload, { ecLevel, compress });
@@ -573,11 +587,17 @@ async function updateGenerator(): Promise<void> {
     );
     ctx.putImageData(imgData, 0, 0);
 
+    previewBox.classList.remove("is-empty");
+    qrPreview.classList.remove("hidden");
+    genPlaceholder.classList.add("hidden");
     genMeta.textContent = `V${matrix.version} · ${matrix.size}×${matrix.size} · EC:${matrix.ecLevel}`;
     btnDownloadPng.disabled = false;
   } catch (err) {
     lastGeneratedPngData = null;
     btnDownloadPng.disabled = true;
+    previewBox.classList.add("is-empty");
+    qrPreview.classList.add("hidden");
+    genPlaceholder.classList.add("hidden");
     genMeta.textContent = "生成エラー";
     genStatus.textContent = err instanceof Error ? err.message : String(err);
     genStatus.classList.add("error");
