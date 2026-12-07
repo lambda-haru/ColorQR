@@ -1,4 +1,8 @@
-import { scanRgbaFrame } from "../vision/pipeline.ts";
+import {
+  type DetectionHint,
+  type ScanOutput,
+  scanRgbaFrameWithHint,
+} from "../vision/pipeline.ts";
 
 export interface WorkerScanRequest {
   readonly id: number;
@@ -10,7 +14,8 @@ export interface WorkerScanRequest {
 export interface WorkerScanResponse {
   readonly id: number;
   readonly found: boolean;
-  readonly output: Awaited<ReturnType<typeof scanRgbaFrame>>;
+  readonly output: ScanOutput | null;
+  readonly hint?: DetectionHint | null;
   readonly error?: string;
 }
 
@@ -18,11 +23,12 @@ self.addEventListener("message", async (ev: MessageEvent<WorkerScanRequest>) => 
   const { id, width, height, buffer } = ev.data;
   try {
     const rgba = new Uint8ClampedArray(buffer);
-    const output = await scanRgbaFrame(rgba, width, height);
+    const detail = await scanRgbaFrameWithHint(rgba, width, height);
     const msg: WorkerScanResponse = {
       id,
-      found: output !== null,
-      output,
+      found: detail.output !== null,
+      output: detail.output,
+      hint: detail.hint,
     };
     self.postMessage(msg);
   } catch (err) {
@@ -30,6 +36,7 @@ self.addEventListener("message", async (ev: MessageEvent<WorkerScanRequest>) => 
       id,
       found: false,
       output: null,
+      hint: null,
       error: err instanceof Error ? err.message : String(err),
     };
     self.postMessage(msg);

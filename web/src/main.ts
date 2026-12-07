@@ -5,8 +5,9 @@ import {
   normalizeExtension,
 } from "./core/dataEncoding.ts";
 import { type CompressMode, type DecodeResult, ECLevel } from "./core/types.ts";
+import { AutoZoomController } from "./vision/autoZoom.ts";
 import type { Point2D } from "./vision/homography.ts";
-import { scanRgbaFrame } from "./vision/pipeline.ts";
+import { scanRgbaFrameWithHint } from "./vision/pipeline.ts";
 import type { WorkerScanRequest, WorkerScanResponse } from "./worker/scannerWorker.ts";
 
 if ("serviceWorker" in navigator) {
@@ -191,7 +192,11 @@ const captureCtx = captureCanvas.getContext("2d", { willReadFrequently: true })!
 let mediaStream: MediaStream | null = null;
 let torchOn = false;
 let zoomPresets: number[] = [1];
-let zoomIdx = 0;
+let autoZoom: AutoZoomController | null = null;
+let autoZoomMode = true;
+let currentZoom = 1.0;
+let zoomModeIndex = 0;
+let zoomApplying = false;
 let scanningPaused = false;
 let rafId = 0;
 let workerBusy = false;
@@ -199,6 +204,8 @@ let reqSeq = 0;
 let lastDecodeResult: DecodeResult | null = null;
 let lastQuad: readonly [Point2D, Point2D, Point2D, Point2D] | null = null;
 let quadTimestamp = 0;
+let lastHintQuad: readonly [Point2D, Point2D, Point2D, Point2D] | null = null;
+let hintTimestamp = 0;
 
 let worker: Worker | null = null;
 const pendingCallbacks = new Map<number, (res: WorkerScanResponse) => void>();
@@ -228,12 +235,17 @@ async function runScanInWorkerOrMain(
 ): Promise<WorkerScanResponse> {
   const w = getWorker();
   if (!w) {
-    const output = await scanRgbaFrame(
+    const detail = await scanRgbaFrameWithHint(
       imageData.data,
       imageData.width,
       imageData.height,
     );
-    return { id: ++reqSeq, found: output !== null, output };
+    return {
+      id: ++reqSeq,
+      found: detail.output !== null,
+      output: detail.output,
+      hint: detail.hint,
+    };
   }
   const id = ++reqSeq;
   const copy = new Uint8ClampedArray(imageData.data);
@@ -252,6 +264,57 @@ async function runScanInWorkerOrMain(
 function setScanStatus(msg: string, isError = false): void {
   scanStatus.textContent = msg;
   scanStatus.classList.toggle("error", isError);
+}
+
+function drawOverlayQuad(
+  ctx: CanvasRenderingContext2D,
+  quad: readonly [Point2D, Point2D, Point2D, Point2D],
+  scale: number,
+  ox: number,
+  oy: number,
+  strokeStyle: string,
+  dashed: boolean,
+): void {
+  ctx.save();
+  ctx.strokeStyle = strokeStyle;
+  ctx.lineWidth = dashed ? 2 : 3;
+  if (dashed) {
+    ctx.setLineDash([6, 4]);
+  }
+  ctx.beginPath();
+  quad.forEach((p, idx) => {
+    const px = p.x * scale + ox;
+    const py = p.y * scale + oy;
+    if (idx === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.closePath();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function updateZoomButtonLabel(): void {
+  const label = `${Number(currentZoom.toFixed(1))}x`;
+  btnZoom.textContent = autoZoomMode ? `Auto (${label})` : label;
+}
+
+async function applyCameraZoom(targetZoom: number): Promise<boolean> {
+  if (!mediaStream || zoomApplying) return false;
+  const track = mediaStream.getVideoTracks()[0];
+  if (!track) return false;
+  zoomApplying = true;
+  try {
+    await track.applyConstraints({
+      advanced: [{ zoom: targetZoom } as unknown as MediaTrackConstraintSet],
+    });
+    currentZoom = targetZoom;
+    updateZoomButtonLabel();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    zoomApplying = false;
+  }
 }
 
 function drawOverlay(): void {
@@ -294,24 +357,19 @@ function drawOverlay(): void {
   ctx.lineTo(gx, gy + boxSize - corner);
   ctx.stroke();
 
-  if (lastQuad && performance.now() - quadTimestamp < 1200 && videoEl.videoWidth > 0) {
+  const now = performance.now();
+  if (videoEl.videoWidth > 0) {
     const vw = videoEl.videoWidth;
     const vh = videoEl.videoHeight;
     const scale = Math.max(w / vw, h / vh);
     const ox = (w - vw * scale) * 0.5;
     const oy = (h - vh * scale) * 0.5;
 
-    ctx.strokeStyle = "#22d3ee";
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    lastQuad.forEach((p, idx) => {
-      const px = p.x * scale + ox;
-      const py = p.y * scale + oy;
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.closePath();
-    ctx.stroke();
+    if (lastQuad && now - quadTimestamp < 1200) {
+      drawOverlayQuad(ctx, lastQuad, scale, ox, oy, "#22d3ee", false);
+    } else if (lastHintQuad && now - hintTimestamp < 700) {
+      drawOverlayQuad(ctx, lastHintQuad, scale, ox, oy, "#f59e0b", true);
+    }
   }
 }
 
@@ -437,9 +495,22 @@ async function scanLoop(): Promise<void> {
           if (resp.found && resp.output) {
             scanningPaused = true;
             lastQuad = resp.output.quad;
+            lastHintQuad = null;
             quadTimestamp = performance.now();
             drawOverlay();
             showResult(resp.output.result);
+          } else {
+            const now = performance.now();
+            if (resp.hint) {
+              lastHintQuad = resp.hint.quad;
+              hintTimestamp = now;
+            }
+            if (autoZoom && autoZoomMode) {
+              const nextZoom = autoZoom.onFrame(resp.hint ?? null, vw, vh, now);
+              if (nextZoom !== null) {
+                void applyCameraZoom(nextZoom);
+              }
+            }
           }
         })
         .catch(() => {
@@ -474,6 +545,7 @@ async function startCamera(): Promise<void> {
     btnCamera.textContent = "カメラ停止";
     scanningPaused = false;
     lastQuad = null;
+    lastHintQuad = null;
     resultCard.classList.add("hidden");
     setScanStatus("ColorQRコードを枠内に映してください");
 
@@ -501,7 +573,7 @@ async function startCamera(): Promise<void> {
       typeof caps.zoom.max === "number" &&
       caps.zoom.max > caps.zoom.min + 0.1
     ) {
-      const { min, max } = caps.zoom;
+      const { min, max, step } = caps.zoom;
       const baseZoom = max >= 1.0 ? Math.max(1.0, min) : min;
       const candidates = [baseZoom, 2.0, 3.0];
       const built: number[] = [];
@@ -515,26 +587,36 @@ async function startCamera(): Promise<void> {
         built.push(max);
       }
       zoomPresets = built;
-      zoomIdx = 0;
       if (zoomPresets.length > 1) {
+        autoZoom = new AutoZoomController({
+          minZoom: baseZoom,
+          maxZoom: Math.min(max, 4.0),
+          stepSize: typeof step === "number" && step > 0 ? step : undefined,
+        });
+        autoZoomMode = true;
+        zoomModeIndex = 0;
+        currentZoom = baseZoom;
         const curZoom = (
           track.getSettings?.() as (MediaTrackSettings & { zoom?: number }) | undefined
         )?.zoom;
-        if (typeof curZoom === "number" && Math.abs(curZoom - zoomPresets[0]) > 0.1) {
-          track
-            .applyConstraints({
-              advanced: [{ zoom: zoomPresets[0] } as unknown as MediaTrackConstraintSet],
-            })
-            .catch(() => {});
+        if (typeof curZoom === "number" && Math.abs(curZoom - baseZoom) > 0.1) {
+          void applyCameraZoom(baseZoom);
         }
-        btnZoom.textContent = `${Number(zoomPresets[0].toFixed(1))}x`;
+        updateZoomButtonLabel();
         btnZoom.classList.remove("hidden");
       } else {
+        autoZoom = null;
+        autoZoomMode = false;
+        zoomModeIndex = 0;
+        currentZoom = 1.0;
         btnZoom.classList.add("hidden");
       }
     } else {
       zoomPresets = [1];
-      zoomIdx = 0;
+      autoZoom = null;
+      autoZoomMode = false;
+      zoomModeIndex = 0;
+      currentZoom = 1.0;
       btnZoom.classList.add("hidden");
     }
 
@@ -565,7 +647,13 @@ function stopCamera(): void {
   btnTorch.textContent = "ライト";
   btnTorch.classList.add("hidden");
   zoomPresets = [1];
-  zoomIdx = 0;
+  autoZoom = null;
+  autoZoomMode = true;
+  currentZoom = 1.0;
+  zoomModeIndex = 0;
+  zoomApplying = false;
+  lastQuad = null;
+  lastHintQuad = null;
   btnZoom.textContent = "1x";
   btnZoom.classList.add("hidden");
   videoEl.srcObject = null;
@@ -600,24 +688,25 @@ btnTorch.addEventListener("click", async () => {
 
 btnZoom.addEventListener("click", async () => {
   if (!mediaStream || zoomPresets.length <= 1) return;
-  const track = mediaStream.getVideoTracks()[0];
-  if (!track) return;
-  const nextIdx = (zoomIdx + 1) % zoomPresets.length;
-  const target = zoomPresets[nextIdx];
-  try {
-    await track.applyConstraints({
-      advanced: [{ zoom: target } as unknown as MediaTrackConstraintSet],
-    });
-    zoomIdx = nextIdx;
-    btnZoom.textContent = `${Number(target.toFixed(1))}x`;
-  } catch {
-    // Ignore unsupported runtime zoom constraint failure
+  zoomModeIndex = (zoomModeIndex + 1) % (zoomPresets.length + 1);
+  if (zoomModeIndex === 0) {
+    autoZoomMode = true;
+    autoZoom?.setEnabled(true, currentZoom, performance.now());
+    updateZoomButtonLabel();
+    return;
   }
+  autoZoomMode = false;
+  const target = zoomPresets[zoomModeIndex - 1];
+  autoZoom?.setEnabled(false, target, performance.now());
+  await applyCameraZoom(target);
+  updateZoomButtonLabel();
 });
 
 btnResume.addEventListener("click", () => {
   scanningPaused = false;
   lastQuad = null;
+  lastHintQuad = null;
+  autoZoom?.reset(performance.now(), currentZoom);
   resultCard.classList.add("hidden");
   setScanStatus("ColorQRコードを枠内に映してください");
 });

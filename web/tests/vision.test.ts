@@ -5,7 +5,12 @@ import test from "node:test";
 
 import { encodeMatrix, matrixToRgba } from "../src/core/codec.ts";
 import { ECLevel } from "../src/core/types.ts";
-import { scanRgbaFrame } from "../src/vision/pipeline.ts";
+import { AutoZoomController } from "../src/vision/autoZoom.ts";
+import {
+  type DetectionHint,
+  scanRgbaFrame,
+  scanRgbaFrameWithHint,
+} from "../src/vision/pipeline.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const pyEnv = {
@@ -386,4 +391,94 @@ test("scanRgbaFrame decodes distant small codes and cluttered backgrounds", asyn
     assert.ok(out !== null, `Failed distant scan for ${tc.label}`);
     assert.equal(out.result.text, tc.payload);
   }
+});
+
+test("AutoZoomController confirms consecutive hints, respects edge/cooldown/cap, and auto-resets", () => {
+  const ctrl = new AutoZoomController({
+    minZoom: 1.0,
+    maxZoom: 4.0,
+    cooldownMs: 1000,
+    resetAfterMs: 2800,
+  });
+
+  const makeHint = (cx: number, cy: number, span: number): DetectionHint => ({
+    centerX: cx,
+    centerY: cy,
+    codeSpanPx: span,
+    moduleSize: 2.0,
+    quad: [
+      { x: cx - span * 0.5, y: cy - span * 0.5 },
+      { x: cx + span * 0.5, y: cy - span * 0.5 },
+      { x: cx + span * 0.5, y: cy + span * 0.5 },
+      { x: cx - span * 0.5, y: cy + span * 0.5 },
+    ],
+  });
+
+  // 1st centered distant hint alone does not zoom
+  assert.equal(ctrl.onFrame(makeHint(540, 960, 140), 1080, 1920, 1000), null);
+  // 2nd consistent centered hint triggers zoom <= 1.8x
+  const z1 = ctrl.onFrame(makeHint(544, 958, 142), 1080, 1920, 1100);
+  assert.ok(z1 !== null && z1 > 1.0 && z1 <= 1.81);
+
+  // Cooldown suppresses immediate subsequent triggers
+  assert.equal(ctrl.onFrame(makeHint(540, 960, 220), 1080, 1920, 1500), null);
+  assert.equal(ctrl.onFrame(makeHint(540, 960, 220), 1080, 1920, 1600), null);
+
+  // Off-center edge hint must be ignored
+  assert.equal(ctrl.onFrame(makeHint(950, 960, 140), 1080, 1920, 2500), null);
+  assert.equal(ctrl.onFrame(makeHint(950, 960, 140), 1080, 1920, 2600), null);
+
+  // Multiple centered steps saturate cleanly at maxZoom = 4.0
+  let cur = z1;
+  let t = 3000;
+  for (let step = 0; step < 5; step++) {
+    ctrl.onFrame(makeHint(540, 960, 120), 1080, 1920, t);
+    const next = ctrl.onFrame(makeHint(540, 960, 120), 1080, 1920, t + 100);
+    if (next !== null) cur = next;
+    t += 1200;
+  }
+  assert.equal(cur, 4.0);
+  assert.equal(ctrl.getZoom(), 4.0);
+
+  // Disabled state never returns zoom changes
+  ctrl.setEnabled(false, 4.0, t);
+  assert.equal(ctrl.onFrame(makeHint(540, 960, 120), 1080, 1920, t + 1500), null);
+  assert.equal(ctrl.onFrame(makeHint(540, 960, 120), 1080, 1920, t + 1600), null);
+  ctrl.setEnabled(true, 4.0, t + 2000);
+
+  // Missing target for >= resetAfterMs resets zoom cleanly back to 1.0
+  assert.equal(ctrl.onFrame(null, 1080, 1920, t + 3000), null);
+  assert.equal(ctrl.onFrame(null, 1080, 1920, t + 5000), 1.0);
+  assert.equal(ctrl.getZoom(), 1.0);
+});
+
+test("scanRgbaFrameWithHint returns accurate zoom hint for overly blurred distant code", async () => {
+  const payload = "ColorQR distant blur hint test 日本語 0123456789 ".repeat(4);
+  const mat = await encodeMatrix(payload, {
+    ecLevel: ECLevel.M,
+    version: 10,
+    compress: "off",
+  });
+  const frame = generatePhoneCameraFrame(mat.cmy, mat.size, {
+    width: 1080,
+    height: 1920,
+    fill: 0.14,
+    rotDeg: 4,
+    tiltX: 0.02,
+    tiltY: 0.02,
+    blurSigma: 0.95,
+    bg: 40,
+  });
+
+  const detail = await scanRgbaFrameWithHint(frame.rgba, frame.width, frame.height);
+  assert.equal(detail.output, null);
+  assert.ok(detail.hint !== null, "Expected DetectionHint even when blur blocks decode");
+  assert.ok(Math.abs(detail.hint.centerX - 540) < 40);
+  assert.ok(Math.abs(detail.hint.centerY - 960) < 40);
+  assert.ok(detail.hint.codeSpanPx > 95 && detail.hint.codeSpanPx < 190);
+
+  const blank = new Uint8ClampedArray(160 * 160 * 4).fill(128);
+  const blankDetail = await scanRgbaFrameWithHint(blank, 160, 160);
+  assert.equal(blankDetail.output, null);
+  assert.equal(blankDetail.hint, null);
 });

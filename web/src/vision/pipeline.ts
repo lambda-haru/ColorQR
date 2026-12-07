@@ -40,6 +40,58 @@ export interface ScanOutput {
   readonly finders: readonly FinderCenter[];
 }
 
+export interface DetectionHint {
+  readonly centerX: number;
+  readonly centerY: number;
+  readonly codeSpanPx: number;
+  readonly moduleSize: number;
+  readonly quad: readonly [Point2D, Point2D, Point2D, Point2D];
+}
+
+export interface FrameScanDetail {
+  readonly output: ScanOutput | null;
+  readonly hint: DetectionHint | null;
+}
+
+function buildHintFromTriple(
+  tlFull: FinderCenter,
+  trFull: FinderCenter,
+  blFull: FinderCenter,
+): DetectionHint | null {
+  if (
+    (tlFull.contrast ?? 0) < 18.0 ||
+    (trFull.contrast ?? 0) < 18.0 ||
+    (blFull.contrast ?? 0) < 18.0
+  ) {
+    return null;
+  }
+  const avgFullMod = (tlFull.moduleSize + trFull.moduleSize + blFull.moduleSize) / 3.0;
+  const dTop = Math.hypot(trFull.x - tlFull.x, trFull.y - tlFull.y);
+  const dLeft = Math.hypot(blFull.x - tlFull.x, blFull.y - tlFull.y);
+  if (dTop < 1.0 || dLeft < 1.0) return null;
+
+  const halfOuter = 3.5 * avgFullMod;
+  const uOutX = ((trFull.x - tlFull.x) / dTop) * halfOuter;
+  const uOutY = ((trFull.y - tlFull.y) / dTop) * halfOuter;
+  const vOutX = ((blFull.x - tlFull.x) / dLeft) * halfOuter;
+  const vOutY = ((blFull.y - tlFull.y) / dLeft) * halfOuter;
+  const brX = trFull.x + blFull.x - tlFull.x;
+  const brY = trFull.y + blFull.y - tlFull.y;
+
+  return {
+    centerX: 0.5 * (trFull.x + blFull.x),
+    centerY: 0.5 * (trFull.y + blFull.y),
+    codeSpanPx: Math.max(dTop, dLeft) + 7.0 * avgFullMod,
+    moduleSize: avgFullMod,
+    quad: [
+      { x: tlFull.x - uOutX - vOutX, y: tlFull.y - uOutY - vOutY },
+      { x: trFull.x + uOutX - vOutX, y: trFull.y + uOutY - vOutY },
+      { x: brX + uOutX + vOutX, y: brY + uOutY + vOutY },
+      { x: blFull.x - uOutX + vOutX, y: blFull.y - uOutY + vOutY },
+    ],
+  };
+}
+
 function buildVersionCandidates(nEst: number, versionHint: number | null): number[] {
   const out: number[] = [];
   const pushUnique = (n: number) => {
@@ -69,6 +121,7 @@ async function runDetectionOnGrayFrame(
   minDelta = 4,
 ): Promise<{
   readonly output: ScanOutput | null;
+  readonly hint: DetectionHint | null;
   readonly finderCount: number;
   readonly fullFinders: FinderCenter[];
 }> {
@@ -107,6 +160,7 @@ async function runDetectionOnGrayFrame(
 
   const fullFinders: FinderCenter[] = detFinders.map(toFullFinder);
   const triples = selectFinderTriples(detFinders, 6);
+  let bestHint: DetectionHint | null = null;
 
   for (const triple of triples) {
     const refined = refineFinderTripleOnRgba(
@@ -121,6 +175,9 @@ async function runDetectionOnGrayFrame(
     const tlFull = refined.tl;
     const trFull = refined.tr;
     const blFull = refined.bl;
+    if (bestHint === null) {
+      bestHint = buildHintFromTriple(tlFull, trFull, blFull);
+    }
     const tlDet = toDetFinder(tlFull);
     const trDet = toDetFinder(trFull);
     const blDet = toDetFinder(blFull);
@@ -323,6 +380,7 @@ async function runDetectionOnGrayFrame(
           ];
           return {
             output: { result, quad, finders: [tlFull, trFull, blFull] },
+            hint: null,
             finderCount: detFinders.length,
             fullFinders,
           };
@@ -350,6 +408,7 @@ async function runDetectionOnGrayFrame(
           ];
           return {
             output: { result, quad, finders: [tlFull, trFull, blFull] },
+            hint: null,
             finderCount: detFinders.length,
             fullFinders,
           };
@@ -360,22 +419,28 @@ async function runDetectionOnGrayFrame(
     }
   }
 
-  return { output: null, finderCount: detFinders.length, fullFinders };
+  return { output: null, hint: bestHint, finderCount: detFinders.length, fullFinders };
 }
 
-export async function scanRgbaFrame(
+export async function scanRgbaFrameWithHint(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
-): Promise<ScanOutput | null> {
+): Promise<FrameScanDetail> {
   if (width < 21 || height < 21 || rgba.length < width * height * 4) {
-    return null;
+    return { output: null, hint: null };
   }
+
+  let bestHint: DetectionHint | null = null;
+  const recordHint = (h: DetectionHint | null) => {
+    if (bestHint === null && h !== null) bestHint = h;
+  };
 
   // Pass 1: Fast full-frame detection at up to 1280px (box-averaged green channel)
   const pass1Gray = downscaleRgbaForDetection(rgba, width, height, 1280, "green");
   const pass1 = await runDetectionOnGrayFrame(rgba, width, height, pass1Gray, "green");
-  if (pass1.output) return pass1.output;
+  if (pass1.output) return { output: pass1.output, hint: null };
+  recordHint(pass1.hint);
 
   // Pass 2: Center-ROI native resolution with tight binarization window & rowStep=1
   if (width >= 100 && height >= 100) {
@@ -405,7 +470,8 @@ export async function scanRgbaFrame(
       0.955,
       2,
     );
-    if (pass2Roi.output) return pass2Roi.output;
+    if (pass2Roi.output) return { output: pass2Roi.output, hint: null };
+    recordHint(pass2Roi.hint);
   }
 
   // Pass 3: High-resolution full frame (for dense V20-V40) and broad/luma fallbacks
@@ -422,7 +488,8 @@ export async function scanRgbaFrame(
       20,
       hiRowStep,
     );
-    if (pass3Hi.output) return pass3Hi.output;
+    if (pass3Hi.output) return { output: pass3Hi.output, hint: null };
+    recordHint(pass3Hi.hint);
   }
 
   if (pass1.finderCount < 3) {
@@ -436,7 +503,8 @@ export async function scanRgbaFrame(
         "green",
         broadRad,
       );
-      if (pass3Broad.output) return pass3Broad.output;
+      if (pass3Broad.output) return { output: pass3Broad.output, hint: null };
+      recordHint(pass3Broad.hint);
     }
     const lumaGray = downscaleRgbaForDetection(rgba, width, height, 1280, "luma");
     const pass3Luma = await runDetectionOnGrayFrame(
@@ -446,7 +514,8 @@ export async function scanRgbaFrame(
       lumaGray,
       "luma",
     );
-    if (pass3Luma.output) return pass3Luma.output;
+    if (pass3Luma.output) return { output: pass3Luma.output, hint: null };
+    recordHint(pass3Luma.hint);
   }
 
   // Pass 4: Center-ROI 2x bilinear upscaled pass for distant tiny codes (1.2-2.2px modules)
@@ -477,7 +546,8 @@ export async function scanRgbaFrame(
       0.96,
       2,
     );
-    if (pass4Up.output) return pass4Up.output;
+    if (pass4Up.output) return { output: pass4Up.output, hint: null };
+    recordHint(pass4Up.hint);
   }
 
   // Pass 5: Clean digital PNG fast-path fallback (handles module_size=1..2 or zero quiet zone)
@@ -486,14 +556,25 @@ export async function scanRgbaFrame(
     try {
       const result = await decodeRgbGrid(clean.rgbGrid, clean.size);
       return {
-        result,
-        quad: null,
-        finders: pass1.fullFinders,
+        output: {
+          result,
+          quad: null,
+          finders: pass1.fullFinders,
+        },
+        hint: null,
       };
     } catch {
       // Not decodable
     }
   }
 
-  return null;
+  return { output: null, hint: bestHint };
+}
+
+export async function scanRgbaFrame(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): Promise<ScanOutput | null> {
+  return (await scanRgbaFrameWithHint(rgba, width, height)).output;
 }
