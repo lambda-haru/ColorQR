@@ -1,0 +1,630 @@
+import "./style.css";
+import { encodeMatrix, matrixToRgba } from "./core/codec.ts";
+import { type CompressMode, type DecodeResult, ECLevel } from "./core/types.ts";
+import type { Point2D } from "./vision/homography.ts";
+import { scanRgbaFrame } from "./vision/pipeline.ts";
+import type { WorkerScanRequest, WorkerScanResponse } from "./worker/scannerWorker.ts";
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+  });
+}
+
+const app = document.querySelector<HTMLDivElement>("#app")!;
+app.innerHTML = `
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-dots" aria-hidden="true">
+        <span class="dot dot-c"></span>
+        <span class="dot dot-m"></span>
+        <span class="dot dot-y"></span>
+      </span>
+      <h1>ColorQR</h1>
+    </div>
+    <span class="badge">3-bit / MCY</span>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="scan" role="tab" aria-selected="true">スキャン</button>
+    <button type="button" class="tab-btn" data-tab="generate" role="tab" aria-selected="false">生成</button>
+  </nav>
+
+  <section id="panel-scan" class="panel active">
+    <div id="https-banner" class="banner hidden">
+      カメラ起動には HTTPS 接続が必要です。HTTP 環境では下の「画像から読み取る」をご利用ください。
+    </div>
+
+    <div class="viewport-wrap">
+      <video id="camera-video" playsinline muted autoplay></video>
+      <canvas id="overlay-canvas"></canvas>
+      <div id="viewport-placeholder" class="viewport-placeholder">
+        <strong>カメラ待機中</strong>
+        <span>「カメラ開始」を押すか、画像ファイルを選択してください</span>
+      </div>
+    </div>
+
+    <div class="controls-row">
+      <button type="button" id="btn-camera" class="btn btn-primary">カメラ開始</button>
+      <button type="button" id="btn-torch" class="btn hidden">ライト</button>
+      <label class="btn" for="scan-file-input">画像から読み取る</label>
+      <input id="scan-file-input" class="sr-only-input" type="file" accept="image/*" />
+    </div>
+
+    <div id="scan-status" class="status-line"></div>
+
+    <div id="result-card" class="card hidden">
+      <div class="card-header">
+        <strong>読み取り結果</strong>
+        <span id="result-meta" class="badge"></span>
+      </div>
+      <pre id="result-body" class="result-body"></pre>
+      <div class="controls-row">
+        <a id="btn-open-url" class="btn btn-accent hidden" target="_blank" rel="noopener noreferrer">リンクを開く</a>
+        <button type="button" id="btn-copy" class="btn">コピー</button>
+        <button type="button" id="btn-save-bin" class="btn">保存</button>
+        <button type="button" id="btn-resume" class="btn btn-primary">続けてスキャン</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-generate" class="panel">
+    <div class="field">
+      <label for="gen-text">格納するテキスト</label>
+      <textarea id="gen-text" placeholder="URLやテキストを入力...">https://example.com / ColorQR 日本語テスト</textarea>
+    </div>
+
+    <div class="controls-row">
+      <label class="btn" for="gen-file-input">ファイルを読み込む</label>
+      <input id="gen-file-input" class="sr-only-input" type="file" />
+      <button type="button" id="btn-clear-file" class="btn hidden">テキスト入力に戻す</button>
+    </div>
+
+    <div class="options-grid">
+      <div class="field">
+        <label for="gen-ec">誤り訂正レベル</label>
+        <select id="gen-ec">
+          <option value="L">L (約7%)</option>
+          <option value="M" selected>M (約15%)</option>
+          <option value="Q">Q (約25%)</option>
+          <option value="H">H (約30%)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="gen-compress">zlib 圧縮</label>
+        <select id="gen-compress">
+          <option value="auto" selected>自動 (auto)</option>
+          <option value="on">常に圧縮 (on)</option>
+          <option value="off">無圧縮 (off)</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="gen-status" class="status-line"></div>
+
+    <div class="preview-box">
+      <canvas id="qr-preview"></canvas>
+    </div>
+
+    <div class="controls-row">
+      <span id="gen-meta" class="badge"></span>
+      <button type="button" id="btn-download-png" class="btn btn-primary">PNGを保存</button>
+    </div>
+  </section>
+`;
+
+// Elements
+const tabButtons = document.querySelectorAll<HTMLButtonElement>(".tab-btn");
+const panelScan = document.querySelector<HTMLElement>("#panel-scan")!;
+const panelGenerate = document.querySelector<HTMLElement>("#panel-generate")!;
+
+const httpsBanner = document.querySelector<HTMLDivElement>("#https-banner")!;
+const videoEl = document.querySelector<HTMLVideoElement>("#camera-video")!;
+const overlayCanvas = document.querySelector<HTMLCanvasElement>("#overlay-canvas")!;
+const placeholderEl = document.querySelector<HTMLDivElement>("#viewport-placeholder")!;
+const btnCamera = document.querySelector<HTMLButtonElement>("#btn-camera")!;
+const btnTorch = document.querySelector<HTMLButtonElement>("#btn-torch")!;
+const scanFileInput = document.querySelector<HTMLInputElement>("#scan-file-input")!;
+const scanStatus = document.querySelector<HTMLDivElement>("#scan-status")!;
+const resultCard = document.querySelector<HTMLDivElement>("#result-card")!;
+const resultMeta = document.querySelector<HTMLSpanElement>("#result-meta")!;
+const resultBody = document.querySelector<HTMLPreElement>("#result-body")!;
+const btnOpenUrl = document.querySelector<HTMLAnchorElement>("#btn-open-url")!;
+const btnCopy = document.querySelector<HTMLButtonElement>("#btn-copy")!;
+const btnSaveBin = document.querySelector<HTMLButtonElement>("#btn-save-bin")!;
+const btnResume = document.querySelector<HTMLButtonElement>("#btn-resume")!;
+
+const genText = document.querySelector<HTMLTextAreaElement>("#gen-text")!;
+const genFileInput = document.querySelector<HTMLInputElement>("#gen-file-input")!;
+const btnClearFile = document.querySelector<HTMLButtonElement>("#btn-clear-file")!;
+const genEc = document.querySelector<HTMLSelectElement>("#gen-ec")!;
+const genCompress = document.querySelector<HTMLSelectElement>("#gen-compress")!;
+const genStatus = document.querySelector<HTMLDivElement>("#gen-status")!;
+const qrPreview = document.querySelector<HTMLCanvasElement>("#qr-preview")!;
+const genMeta = document.querySelector<HTMLSpanElement>("#gen-meta")!;
+const btnDownloadPng = document.querySelector<HTMLButtonElement>("#btn-download-png")!;
+
+if (!window.isSecureContext) {
+  httpsBanner.classList.remove("hidden");
+}
+
+// ---------------------------------------------------------------------------
+// Tab switching
+// ---------------------------------------------------------------------------
+let currentTab: "scan" | "generate" = "scan";
+for (const btn of tabButtons) {
+  btn.addEventListener("click", () => {
+    const tab = btn.dataset.tab as "scan" | "generate";
+    currentTab = tab;
+    for (const b of tabButtons) {
+      const isAct = b.dataset.tab === tab;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-selected", String(isAct));
+    }
+    panelScan.classList.toggle("active", tab === "scan");
+    panelGenerate.classList.toggle("active", tab === "generate");
+    if (tab !== "scan") {
+      stopCamera();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Scanner & Web Worker
+// ---------------------------------------------------------------------------
+const captureCanvas = document.createElement("canvas");
+const captureCtx = captureCanvas.getContext("2d", { willReadFrequently: true })!;
+let mediaStream: MediaStream | null = null;
+let torchOn = false;
+let scanningPaused = false;
+let rafId = 0;
+let workerBusy = false;
+let reqSeq = 0;
+let lastDecodeResult: DecodeResult | null = null;
+let lastQuad: readonly [Point2D, Point2D, Point2D, Point2D] | null = null;
+let quadTimestamp = 0;
+
+let worker: Worker | null = null;
+const pendingCallbacks = new Map<number, (res: WorkerScanResponse) => void>();
+
+function getWorker(): Worker | null {
+  if (worker) return worker;
+  if (typeof Worker === "undefined") return null;
+  try {
+    worker = new Worker(new URL("./worker/scannerWorker.ts", import.meta.url), {
+      type: "module",
+    });
+    worker.onmessage = (ev: MessageEvent<WorkerScanResponse>) => {
+      const cb = pendingCallbacks.get(ev.data.id);
+      if (cb) {
+        pendingCallbacks.delete(ev.data.id);
+        cb(ev.data);
+      }
+    };
+    return worker;
+  } catch {
+    return null;
+  }
+}
+
+async function runScanInWorkerOrMain(
+  imageData: ImageData,
+): Promise<WorkerScanResponse> {
+  const w = getWorker();
+  if (!w) {
+    const output = await scanRgbaFrame(
+      imageData.data,
+      imageData.width,
+      imageData.height,
+    );
+    return { id: ++reqSeq, found: output !== null, output };
+  }
+  const id = ++reqSeq;
+  const copy = new Uint8ClampedArray(imageData.data);
+  const req: WorkerScanRequest = {
+    id,
+    width: imageData.width,
+    height: imageData.height,
+    buffer: copy.buffer,
+  };
+  return new Promise((resolve) => {
+    pendingCallbacks.set(id, resolve);
+    w.postMessage(req, [copy.buffer]);
+  });
+}
+
+function setScanStatus(msg: string, isError = false): void {
+  scanStatus.textContent = msg;
+  scanStatus.classList.toggle("error", isError);
+}
+
+function drawOverlay(): void {
+  const rect = overlayCanvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(rect.width));
+  const h = Math.max(1, Math.round(rect.height));
+  if (overlayCanvas.width !== w || overlayCanvas.height !== h) {
+    overlayCanvas.width = w;
+    overlayCanvas.height = h;
+  }
+  const ctx = overlayCanvas.getContext("2d")!;
+  ctx.clearRect(0, 0, w, h);
+
+  if (!mediaStream) return;
+
+  // Viewfinder square guide
+  const boxSize = Math.min(w, h) * 0.72;
+  const gx = (w - boxSize) * 0.5;
+  const gy = (h - boxSize) * 0.5;
+  const corner = 24;
+
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.55)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  // Top-left
+  ctx.moveTo(gx, gy + corner);
+  ctx.lineTo(gx, gy);
+  ctx.lineTo(gx + corner, gy);
+  // Top-right
+  ctx.moveTo(gx + boxSize - corner, gy);
+  ctx.lineTo(gx + boxSize, gy);
+  ctx.lineTo(gx + boxSize, gy + corner);
+  // Bottom-right
+  ctx.moveTo(gx + boxSize, gy + boxSize - corner);
+  ctx.lineTo(gx + boxSize, gy + boxSize);
+  ctx.lineTo(gx + boxSize - corner, gy + boxSize);
+  // Bottom-left
+  ctx.moveTo(gx + corner, gy + boxSize);
+  ctx.lineTo(gx, gy + boxSize);
+  ctx.lineTo(gx, gy + boxSize - corner);
+  ctx.stroke();
+
+  if (lastQuad && performance.now() - quadTimestamp < 1200 && videoEl.videoWidth > 0) {
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    const scale = Math.max(w / vw, h / vh);
+    const ox = (w - vw * scale) * 0.5;
+    const oy = (h - vh * scale) * 0.5;
+
+    ctx.strokeStyle = "#22d3ee";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    lastQuad.forEach((p, idx) => {
+      const px = p.x * scale + ox;
+      const py = p.y * scale + oy;
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.stroke();
+  }
+}
+
+function showResult(res: DecodeResult): void {
+  lastDecodeResult = res;
+  resultMeta.textContent = `V${res.version} · EC:${res.ecLevel} · ${res.data.length}B`;
+  if (res.text !== null) {
+    resultBody.textContent = res.text;
+    const trimmed = res.text.trim();
+    if (/^https?:\/\/\S+$/i.test(trimmed)) {
+      btnOpenUrl.href = trimmed;
+      btnOpenUrl.classList.remove("hidden");
+    } else {
+      btnOpenUrl.classList.add("hidden");
+    }
+  } else {
+    const previewHex = Array.from(res.data.slice(0, 64))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join(" ");
+    resultBody.textContent = `<バイナリデータ ${res.data.length} バイト>\n${previewHex}${res.data.length > 64 ? " ..." : ""}`;
+    btnOpenUrl.classList.add("hidden");
+  }
+  resultCard.classList.remove("hidden");
+  btnResume.classList.toggle("hidden", !mediaStream);
+  setScanStatus("読み取りに成功しました");
+  if (navigator.vibrate) {
+    navigator.vibrate(40);
+  }
+}
+
+async function scanLoop(): Promise<void> {
+  if (!mediaStream || currentTab !== "scan") return;
+  drawOverlay();
+
+  if (!scanningPaused && !workerBusy && videoEl.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA) {
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    if (vw >= 21 && vh >= 21) {
+      if (captureCanvas.width !== vw || captureCanvas.height !== vh) {
+        captureCanvas.width = vw;
+        captureCanvas.height = vh;
+      }
+      captureCtx.drawImage(videoEl, 0, 0, vw, vh);
+      const imgData = captureCtx.getImageData(0, 0, vw, vh);
+      workerBusy = true;
+      runScanInWorkerOrMain(imgData)
+        .then((resp) => {
+          workerBusy = false;
+          if (!mediaStream || scanningPaused) return;
+          if (resp.found && resp.output) {
+            scanningPaused = true;
+            lastQuad = resp.output.quad;
+            quadTimestamp = performance.now();
+            drawOverlay();
+            showResult(resp.output.result);
+          }
+        })
+        .catch(() => {
+          workerBusy = false;
+        });
+    }
+  }
+
+  rafId = requestAnimationFrame(() => {
+    void scanLoop();
+  });
+}
+
+async function startCamera(): Promise<void> {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setScanStatus("この環境ではカメラAPIを利用できません（画像から読み取りをご利用ください）", true);
+    return;
+  }
+  setScanStatus("カメラを起動中...");
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+      audio: false,
+    });
+    videoEl.srcObject = mediaStream;
+    await videoEl.play();
+    placeholderEl.classList.add("hidden");
+    btnCamera.textContent = "カメラ停止";
+    scanningPaused = false;
+    lastQuad = null;
+    resultCard.classList.add("hidden");
+    setScanStatus("ColorQRコードを枠内に映してください");
+
+    const track = mediaStream.getVideoTracks()[0];
+    const caps = track?.getCapabilities?.() as MediaTrackCapabilities & {
+      torch?: boolean;
+      focusMode?: string[];
+    };
+    if (caps?.focusMode?.includes("continuous")) {
+      track
+        .applyConstraints({
+          advanced: [{ focusMode: "continuous" } as unknown as MediaTrackConstraintSet],
+        })
+        .catch(() => {});
+    }
+    if (caps && caps.torch) {
+      btnTorch.classList.remove("hidden");
+    } else {
+      btnTorch.classList.add("hidden");
+    }
+
+    rafId = requestAnimationFrame(() => {
+      void scanLoop();
+    });
+  } catch (err) {
+    stopCamera();
+    setScanStatus(
+      `カメラを起動できませんでした: ${err instanceof Error ? err.message : String(err)}`,
+      true,
+    );
+  }
+}
+
+function stopCamera(): void {
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+  if (mediaStream) {
+    for (const track of mediaStream.getTracks()) {
+      track.stop();
+    }
+    mediaStream = null;
+  }
+  torchOn = false;
+  btnTorch.textContent = "ライト";
+  btnTorch.classList.add("hidden");
+  videoEl.srcObject = null;
+  placeholderEl.classList.remove("hidden");
+  btnCamera.textContent = "カメラ開始";
+  drawOverlay();
+}
+
+btnCamera.addEventListener("click", () => {
+  if (mediaStream) {
+    stopCamera();
+    setScanStatus("");
+  } else {
+    void startCamera();
+  }
+});
+
+btnTorch.addEventListener("click", async () => {
+  if (!mediaStream) return;
+  const track = mediaStream.getVideoTracks()[0];
+  if (!track) return;
+  torchOn = !torchOn;
+  try {
+    await track.applyConstraints({
+      advanced: [{ torch: torchOn } as MediaTrackConstraintSet],
+    });
+    btnTorch.textContent = torchOn ? "ライト消灯" : "ライト";
+  } catch {
+    torchOn = false;
+  }
+});
+
+btnResume.addEventListener("click", () => {
+  scanningPaused = false;
+  lastQuad = null;
+  resultCard.classList.add("hidden");
+  setScanStatus("ColorQRコードを枠内に映してください");
+});
+
+btnCopy.addEventListener("click", async () => {
+  if (!lastDecodeResult) return;
+  const text = lastDecodeResult.text ?? resultBody.textContent ?? "";
+  try {
+    await navigator.clipboard.writeText(text);
+    const prev = btnCopy.textContent;
+    btnCopy.textContent = "コピー済み";
+    setTimeout(() => {
+      btnCopy.textContent = prev;
+    }, 1200);
+  } catch {
+    setScanStatus("クリップボードへのコピーに失敗しました", true);
+  }
+});
+
+btnSaveBin.addEventListener("click", () => {
+  if (!lastDecodeResult) return;
+  const copy = new Uint8Array(lastDecodeResult.data.byteLength);
+  copy.set(lastDecodeResult.data);
+  const blob = new Blob([copy], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = lastDecodeResult.text !== null ? "colorqr-decoded.txt" : "colorqr-decoded.bin";
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+scanFileInput.addEventListener("change", async () => {
+  const file = scanFileInput.files?.[0];
+  scanFileInput.value = "";
+  if (!file) return;
+
+  setScanStatus("画像を解析中...");
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxDim = 2000;
+    const scale =
+      Math.max(bitmap.width, bitmap.height) > maxDim
+        ? maxDim / Math.max(bitmap.width, bitmap.height)
+        : 1.0;
+    const w = Math.max(21, Math.round(bitmap.width * scale));
+    const h = Math.max(21, Math.round(bitmap.height * scale));
+    captureCanvas.width = w;
+    captureCanvas.height = h;
+    captureCtx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+    const imgData = captureCtx.getImageData(0, 0, w, h);
+
+    const resp = await runScanInWorkerOrMain(imgData);
+    if (resp.found && resp.output) {
+      scanningPaused = true;
+      showResult(resp.output.result);
+    } else {
+      setScanStatus("画像からColorQRコードを検出できませんでした", true);
+    }
+  } catch (err) {
+    setScanStatus(
+      `画像読み込みエラー: ${err instanceof Error ? err.message : String(err)}`,
+      true,
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Generator
+// ---------------------------------------------------------------------------
+let customFileBytes: Uint8Array | null = null;
+let genTimer = 0;
+let lastGeneratedPngData: {
+  readonly rgba: Uint8ClampedArray;
+  readonly width: number;
+  readonly height: number;
+} | null = null;
+
+async function updateGenerator(): Promise<void> {
+  const payload: string | Uint8Array = customFileBytes ?? genText.value;
+  const ecLevel = genEc.value as ECLevel;
+  const compress = genCompress.value as CompressMode;
+
+  genStatus.textContent = "";
+  genStatus.classList.remove("error");
+
+  try {
+    const matrix = await encodeMatrix(payload, { ecLevel, compress });
+    const moduleSize = matrix.size > 90 ? 6 : 10;
+    const rendered = matrixToRgba(matrix, moduleSize, 4);
+    lastGeneratedPngData = rendered;
+
+    qrPreview.width = rendered.width;
+    qrPreview.height = rendered.height;
+    const ctx = qrPreview.getContext("2d")!;
+    const imgData = new ImageData(
+      new Uint8ClampedArray(rendered.rgba),
+      rendered.width,
+      rendered.height,
+    );
+    ctx.putImageData(imgData, 0, 0);
+
+    genMeta.textContent = `V${matrix.version} · ${matrix.size}×${matrix.size} · EC:${matrix.ecLevel}`;
+    btnDownloadPng.disabled = false;
+  } catch (err) {
+    lastGeneratedPngData = null;
+    btnDownloadPng.disabled = true;
+    genMeta.textContent = "生成エラー";
+    genStatus.textContent = err instanceof Error ? err.message : String(err);
+    genStatus.classList.add("error");
+  }
+}
+
+function scheduleGenerator(): void {
+  if (genTimer) clearTimeout(genTimer);
+  genTimer = window.setTimeout(() => {
+    void updateGenerator();
+  }, 150);
+}
+
+genText.addEventListener("input", () => {
+  customFileBytes = null;
+  btnClearFile.classList.add("hidden");
+  scheduleGenerator();
+});
+genEc.addEventListener("change", () => void updateGenerator());
+genCompress.addEventListener("change", () => void updateGenerator());
+
+genFileInput.addEventListener("change", async () => {
+  const file = genFileInput.files?.[0];
+  genFileInput.value = "";
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  customFileBytes = new Uint8Array(buf);
+  genText.disabled = true;
+  genText.placeholder = `ファイル選択中: ${file.name} (${file.size} bytes)`;
+  btnClearFile.classList.remove("hidden");
+  void updateGenerator();
+});
+
+btnClearFile.addEventListener("click", () => {
+  customFileBytes = null;
+  genText.disabled = false;
+  genText.placeholder = "URLやテキストを入力...";
+  btnClearFile.classList.add("hidden");
+  void updateGenerator();
+});
+
+btnDownloadPng.addEventListener("click", () => {
+  if (!lastGeneratedPngData) return;
+  qrPreview.toBlob((blob) => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "colorqr.png";
+    a.click();
+    URL.revokeObjectURL(url);
+  }, "image/png");
+});
+
+void updateGenerator();
