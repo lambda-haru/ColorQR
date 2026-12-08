@@ -14,7 +14,7 @@ from colorqr.audio_codec import (
     prepare_continuous_audio_samples,
     reconstruct_pcm16_from_calibrated_strips,
 )
-from colorqr.calibration import classify_rgb_grid
+from colorqr.calibration import calibrate_rgb_to_llr
 from colorqr.data_encoding import (
     decode_data_codewords_with_meta,
     select_version_and_encode_data,
@@ -27,9 +27,15 @@ from colorqr.float_calibration import (
 )
 from colorqr.format_info import (
     AUDIO_FORMAT_MASK,
-    decode_format_info_auto,
     decode_format_info_channels,
+    decode_unified_format_binary,
+    decode_unified_format_llr,
     decode_version_info,
+    encode_unified_format_45,
+    encode_version_bits,
+    format_info_coords,
+    try_decode_audio_format_samples,
+    version_info_coords,
 )
 from colorqr.image_io import (
     image_to_rgb_grid_and_box,
@@ -42,17 +48,26 @@ from colorqr.layout import (
     build_audio_base_grid,
     build_base_grid,
     data_module_coords,
-    mask_patterns,
+    mask_patterns_128,
     pack_codewords_to_cmy_bits,
     read_format_info_samples,
+    read_unified_format_binary,
+    read_unified_format_llr,
     read_version_info_samples,
-    select_best_masks_and_apply,
+    s_random_interleave_3d,
+    select_best_mask_and_apply,
     unpack_cmy_bits_to_codewords,
 )
-from colorqr.rs import rs_deinterleave_and_decode, rs_encode_and_interleave
+from colorqr.ldpc import (
+    get_ldpc_spec,
+    ldpc_decode_bicm_id,
+    ldpc_decode_binary,
+    ldpc_encode_codewords,
+)
 from colorqr.spec import (
     AUDIO_DEFAULT_SUB_PX,
     AUDIO_STRIP_SCALE,
+    CANONICAL_CMY,
     MIN_AUDIO_VERSION,
     data_module_count,
     get_rs_spec,
@@ -67,8 +82,20 @@ from colorqr.types import (
     DecodeResult,
     ECLevel,
     FormatError,
+    LDPCDecodeError,
     ReedSolomonError,
 )
+
+# Maps (mask_bits_3 in 0..7 [C<<2|M<<1|Y], unmasked_canon_idx in 0..7) -> masked_canon_idx
+_CMY_BITS_TO_CANON_IDX = np.array([0, 3, 2, 6, 1, 5, 4, 7], dtype=np.intp)
+_PERM_MASK_XOR = np.empty((8, 8), dtype=np.intp)
+for _mc in range(8):
+    _mvec = np.array([(_mc >> 2) & 1, (_mc >> 1) & 1, _mc & 1], dtype=np.uint8)
+    for _ku in range(8):
+        _vis = CANONICAL_CMY[_ku] ^ _mvec
+        _PERM_MASK_XOR[_mc, _ku] = _CMY_BITS_TO_CANON_IDX[
+            (int(_vis[0]) << 2) | (int(_vis[1]) << 1) | int(_vis[2])
+        ]
 
 
 def encode_matrix(
@@ -76,34 +103,46 @@ def encode_matrix(
     ec_level: ECLevel | str = ECLevel.M,
     version: int | None = None,
     compress: str = "auto",
-    masks: tuple[int, int, int] | None = None,
+    mask_id: int | None = None,
     *,
     extension: str | None = None,
 ) -> ColorQRMatrix:
     """Encode a string or byte payload into a ColorQRMatrix."""
     ec = ECLevel.parse(ec_level)
-    if masks is not None:
-        if len(masks) != 3 or any(not (0 <= m <= 7) for m in masks):
-            raise ValueError(f"masks must be a 3-tuple of ints in 0..7, got {masks!r}")
+    if mask_id is not None and not (0 <= mask_id <= 127):
+        raise ValueError(f"mask_id must be in 0..127, got {mask_id!r}")
 
     sel_version, data_cw, _, _ = select_version_and_encode_data(
         data, ec, version=version, compress=compress, extension=extension
     )
-    spec = get_rs_spec(sel_version, ec)
-    codewords = rs_encode_and_interleave(data_cw, spec)
+    codewords = ldpc_encode_codewords(data_cw, sel_version, ec)
+    tx_bits = np.unpackbits(np.frombuffer(codewords, dtype=np.uint8), bitorder="big")
+    num_tx_px = tx_bits.size // 3
 
-    base_cmy, func_mask = build_base_grid(sel_version)
+    base_cmy, func_mask = build_base_grid(sel_version, hybrid_color_pilots=True)
     data_rows, data_cols = data_module_coords(sel_version)
-    cmy_bits = pack_codewords_to_cmy_bits(codewords, data_rows.size)
-    base_cmy[data_rows, data_cols] = cmy_bits
+    tx_to_slot, _ = s_random_interleave_3d(sel_version, num_tx_px)
 
-    final_cmy, chosen_masks = select_best_masks_and_apply(
-        base_cmy, func_mask, ec, forced_masks=masks
+    grid_data_cmy = np.empty((data_rows.size, 3), dtype=np.uint8)
+    tx_flat = np.empty(num_tx_px * 3, dtype=np.uint8)
+    tx_flat[tx_to_slot] = tx_bits
+    grid_data_cmy[:num_tx_px] = tx_flat.reshape(num_tx_px, 3)
+
+    # Deterministic balanced canonical colors in remainder modules (0..7)
+    rem = data_rows.size - num_tx_px
+    if rem > 0:
+        for j in range(rem):
+            grid_data_cmy[num_tx_px + j] = CANONICAL_CMY[j & 7]
+
+    base_cmy[data_rows, data_cols] = grid_data_cmy
+
+    final_cmy, chosen_mask_id = select_best_mask_and_apply(
+        base_cmy, func_mask, ec, forced_mask_id=mask_id
     )
     return ColorQRMatrix(
         version=sel_version,
         ec_level=ec,
-        masks=chosen_masks,
+        mask_id=chosen_mask_id,
         cmy=final_cmy,
     )
 
@@ -117,7 +156,7 @@ def encode_to_png(
     compress: str = "auto",
     module_size: int = 10,
     quiet_zone: int = 4,
-    masks: tuple[int, int, int] | None = None,
+    mask_id: int | None = None,
     extension: str | None = None,
 ) -> Image.Image:
     """Encode payload into a ColorQR symbol and render/optionally save as sRGB PNG."""
@@ -126,7 +165,7 @@ def encode_to_png(
         ec_level=ec_level,
         version=version,
         compress=compress,
-        masks=masks,
+        mask_id=mask_id,
         extension=extension,
     )
     img = render_png(matrix, module_size=module_size, quiet_zone=quiet_zone)
@@ -206,7 +245,7 @@ def encode_audio_matrix(
     return ColorQRMatrix(
         version=sel_version,
         ec_level=ec,
-        masks=(0, 0, 0),
+        mask_id=0,
         cmy=final_cmy,
         is_audio=True,
         rgb_float=base_rgb_float.astype(np.float32),
@@ -311,7 +350,7 @@ def decode_audio_matrix(matrix: ColorQRMatrix) -> DecodeResult:
         data=wav_bytes,
         version=matrix.version,
         ec_level=ec_level,
-        masks=masks,
+        mask_id=0,
         modes=(),
         compressed=False,
         corrected_errors=hdr_err,
@@ -339,21 +378,21 @@ def decode_matrix(cmy_grid: NDArray[np.uint8] | NDArray[np.integer]) -> DecodeRe
         v_samples = read_version_info_samples(cmy_u8)
         decode_version_info(v_samples, expected_version=version)
 
-    fmt_samples = read_format_info_samples(cmy_u8)
-    ec_level, masks, fmt_bit_errors = decode_format_info_channels(fmt_samples)
+    copy1_45, copy2_45 = read_unified_format_binary(cmy_u8)
+    ec_level, mask_id, fmt_bit_errors = decode_unified_format_binary(copy1_45, copy2_45)
 
-    spec = get_rs_spec(version, ec_level)
+    spec = get_ldpc_spec(version, ec_level)
+    num_tx_px = spec.total_bits // 3
     data_rows, data_cols = data_module_coords(version)
-    patterns = mask_patterns(version)
+    pats128 = mask_patterns_128(version)
 
-    unmasked_bits = np.empty((data_rows.size, 3), dtype=np.uint8)
-    for ch in range(3):
-        unmasked_bits[:, ch] = (
-            cmy_u8[data_rows, data_cols, ch] ^ patterns[masks[ch], data_rows, data_cols]
-        )
+    dr_tx = data_rows[:num_tx_px]
+    dc_tx = data_cols[:num_tx_px]
+    unmasked_px = cmy_u8[dr_tx, dc_tx] ^ pats128[mask_id, dr_tx, dc_tx]
+    tx_to_slot, tx_channels = s_random_interleave_3d(version, num_tx_px)
+    rx_tx_bits = unmasked_px.reshape(-1)[tx_to_slot]
 
-    codewords = unpack_cmy_bits_to_codewords(unmasked_bits, spec.total_codewords)
-    data_cw, corrected_errors = rs_deinterleave_and_decode(codewords, spec)
+    data_cw, corrected_errors = ldpc_decode_binary(rx_tx_bits, tx_channels, version, ec_level)
     raw_bytes, modes, compressed, extension = decode_data_codewords_with_meta(
         data_cw, version
     )
@@ -362,7 +401,7 @@ def decode_matrix(cmy_grid: NDArray[np.uint8] | NDArray[np.integer]) -> DecodeRe
         data=raw_bytes,
         version=version,
         ec_level=ec_level,
-        masks=masks,
+        mask_id=mask_id,
         modes=modes,
         compressed=compressed,
         corrected_errors=corrected_errors,
@@ -470,7 +509,7 @@ def decode_audio_from_grid_and_box(
         data=wav_bytes,
         version=version,
         ec_level=ec_level,
-        masks=masks,
+        mask_id=0,
         modes=(),
         compressed=False,
         corrected_errors=hdr_err,
@@ -478,6 +517,134 @@ def decode_audio_from_grid_and_box(
         extension="wav",
         audio=audio_info,
     )
+
+
+def _build_format_ref_coords(
+    n: int, ec_level: ECLevel, mask_id: int
+) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.uint8]]:
+    c45 = encode_unified_format_45(ec_level, mask_id)
+    copy1, copy2 = format_info_coords(n)
+    rows: list[int] = []
+    cols: list[int] = []
+    idxs: list[int] = []
+    for idx in range(15):
+        c_bit = (c45 >> (44 - idx * 3)) & 1
+        m_bit = (c45 >> (44 - (idx * 3 + 1))) & 1
+        y_bit = (c45 >> (44 - (idx * 3 + 2))) & 1
+        col_idx = int(_CMY_BITS_TO_CANON_IDX[(c_bit << 2) | (m_bit << 1) | y_bit])
+        for r_f, c_f in (copy1[idx], copy2[idx]):
+            rows.append(r_f)
+            cols.append(c_f)
+            idxs.append(col_idx)
+    return np.array(rows, dtype=np.intp), np.array(cols, dtype=np.intp), np.array(idxs, dtype=np.uint8)
+
+
+def _decode_calibrated_llr_pass(
+    cal,
+    version: int,
+    *,
+    deep: bool,
+) -> tuple[DecodeResult, tuple[ECLevel, int] | None]:
+    ec_level, mask_id, fmt_bit_errors = decode_unified_format_llr(
+        read_unified_format_llr(cal.llr_cmy)
+    )
+    spec = get_ldpc_spec(version, ec_level)
+    num_tx_px = spec.total_bits // 3
+    data_rows, data_cols = data_module_coords(version)
+    dr_tx = data_rows[:num_tx_px]
+    dc_tx = data_cols[:num_tx_px]
+
+    pats128 = mask_patterns_128(version)
+    mask_px = pats128[mask_id, dr_tx, dc_tx]
+    mask_code = (mask_px[:, 0] << 2) | (mask_px[:, 1] << 1) | mask_px[:, 2]
+
+    logp8_vis = cal.logp8[dr_tx, dc_tx]
+    logp8_unmasked = logp8_vis[np.arange(num_tx_px)[:, None], _PERM_MASK_XOR[mask_code]]
+
+    tx_to_slot, _ = s_random_interleave_3d(version, num_tx_px)
+    hard_unmasked = (cal.cmy_hard[dr_tx, dc_tx] ^ mask_px).reshape(-1)[tx_to_slot]
+
+    data_cw, corrected_errors = ldpc_decode_bicm_id(
+        logp8_unmasked, tx_to_slot, version, ec_level, hard_init_tx=hard_unmasked, deep=deep
+    )
+    raw_bytes, modes, compressed, extension = decode_data_codewords_with_meta(
+        data_cw, version
+    )
+    res = DecodeResult(
+        data=raw_bytes,
+        version=version,
+        ec_level=ec_level,
+        mask_id=mask_id,
+        modes=modes,
+        compressed=compressed,
+        corrected_errors=corrected_errors,
+        format_bit_errors=fmt_bit_errors,
+        extension=extension,
+    )
+    return res, (ec_level, mask_id)
+
+
+def _decode_rgb_grid_standard(
+    arr: NDArray[np.float64],
+    *,
+    spatial_interpolation: bool = True,
+) -> DecodeResult:
+    """2-pass soft optical ColorQR decoder (4-corner + 3x3 unmix -> Pass 2 Wiener PSF + deep BICM-ID)."""
+    n = arr.shape[0]
+    try:
+        version = version_from_size(n)
+    except ValueError as exc:
+        raise DecodeError(str(exc)) from exc
+
+    known_fmt: tuple[ECLevel, int] | None = None
+    last_exc: Exception | None = None
+
+    # Pass 1: Fast 4-corner normalization + 3x3 unmixing + channel variance LLRs + BICM-ID
+    try:
+        cal1 = calibrate_rgb_to_llr(
+            arr, spatial_interpolation=spatial_interpolation, deblur_psf=False
+        )
+        try:
+            known_fmt = decode_unified_format_llr(read_unified_format_llr(cal1.llr_cmy))[:2]
+        except FormatError:
+            known_fmt = None
+        res, _ = _decode_calibrated_llr_pass(cal1, version, deep=False)
+        return res
+    except (DecodeError, FormatError, LDPCDecodeError) as exc:
+        last_exc = exc
+
+    # Pass 2: Wiener PSF deblurring + extra Format Info self-recalibration + deep BICM-ID
+    fmt_ok = known_fmt is not None
+    for sp_flag in (spatial_interpolation, not spatial_interpolation):
+        if sp_flag != spatial_interpolation and not fmt_ok:
+            break
+        try:
+            extra_ref = (
+                _build_format_ref_coords(n, known_fmt[0], known_fmt[1])
+                if known_fmt is not None
+                else None
+            )
+            cal2 = calibrate_rgb_to_llr(
+                arr,
+                spatial_interpolation=sp_flag,
+                deblur_psf=True,
+                extra_ref_coords=extra_ref,
+            )
+            if known_fmt is None:
+                ec2, m2, _ = decode_unified_format_llr(read_unified_format_llr(cal2.llr_cmy))
+                fmt_ok = True
+                cal2 = calibrate_rgb_to_llr(
+                    arr,
+                    spatial_interpolation=sp_flag,
+                    deblur_psf=True,
+                    extra_ref_coords=_build_format_ref_coords(n, ec2, m2),
+                )
+            res, _ = _decode_calibrated_llr_pass(cal2, version, deep=True)
+            return res
+        except (DecodeError, FormatError, LDPCDecodeError) as exc:
+            last_exc = exc
+
+    raise (last_exc if last_exc is not None else DecodeError("Failed to decode standard ColorQR"))
 
 
 def decode_rgb_grid(
@@ -490,23 +657,29 @@ def decode_rgb_grid(
     if arr.ndim != 3 or arr.shape[0] != arr.shape[1] or arr.shape[2] != 3:
         raise DecodeError(f"Expected square (N, N, 3) RGB grid, got shape {arr.shape}")
 
-    bin_cmy = binarize_grid_with_corners(arr)
+    n = arr.shape[0]
     try:
-        _, _, _, is_audio = decode_format_info_auto(read_format_info_samples(bin_cmy))
-    except (DecodeError, FormatError):
-        is_audio = False
+        version = version_from_size(n)
+    except ValueError as exc:
+        raise DecodeError(str(exc)) from exc
+
+    is_audio = False
+    if version >= MIN_AUDIO_VERSION:
+        bin_cmy = binarize_grid_with_corners(arr)
+        is_audio = try_decode_audio_format_samples(read_format_info_samples(bin_cmy)) is not None
 
     if is_audio:
         return decode_audio_from_grid_and_box(arr, box=None)
 
     try:
-        cmy_grid = classify_rgb_grid(arr, spatial_interpolation=spatial_interpolation)
-        return decode_matrix(cmy_grid)
-    except (DecodeError, FormatError, ReedSolomonError) as std_exc:
-        try:
-            return decode_audio_from_grid_and_box(arr, box=None)
-        except (DecodeError, FormatError, ReedSolomonError):
-            raise std_exc
+        return _decode_rgb_grid_standard(arr, spatial_interpolation=spatial_interpolation)
+    except (DecodeError, FormatError, LDPCDecodeError) as std_exc:
+        if version >= MIN_AUDIO_VERSION:
+            try:
+                return decode_audio_from_grid_and_box(arr, box=None)
+            except (DecodeError, FormatError, ReedSolomonError):
+                pass
+        raise std_exc
 
 
 def decode_image(
@@ -516,23 +689,26 @@ def decode_image(
 ) -> DecodeResult:
     """Stage 3 decoder: extract grid + full-resolution strips from an image and decode."""
     rgb_grid, box = image_to_rgb_grid_and_box(image_or_path)
-    bin_cmy = binarize_grid_with_corners(rgb_grid)
-    try:
-        _, _, _, is_audio = decode_format_info_auto(read_format_info_samples(bin_cmy))
-    except (DecodeError, FormatError):
-        is_audio = False
+    n = rgb_grid.shape[0]
+    version = version_from_size(n)
+
+    is_audio = False
+    if version >= MIN_AUDIO_VERSION:
+        bin_cmy = binarize_grid_with_corners(rgb_grid)
+        is_audio = try_decode_audio_format_samples(read_format_info_samples(bin_cmy)) is not None
 
     if is_audio:
         return decode_audio_from_grid_and_box(rgb_grid, box=box)
 
     try:
-        cmy_grid = classify_rgb_grid(rgb_grid, spatial_interpolation=spatial_interpolation)
-        return decode_matrix(cmy_grid)
-    except (DecodeError, FormatError, ReedSolomonError) as std_exc:
-        try:
-            return decode_audio_from_grid_and_box(rgb_grid, box=box)
-        except (DecodeError, FormatError, ReedSolomonError):
-            raise std_exc
+        return _decode_rgb_grid_standard(rgb_grid, spatial_interpolation=spatial_interpolation)
+    except (DecodeError, FormatError, LDPCDecodeError) as std_exc:
+        if version >= MIN_AUDIO_VERSION:
+            try:
+                return decode_audio_from_grid_and_box(rgb_grid, box=box)
+            except (DecodeError, FormatError, ReedSolomonError):
+                pass
+        raise std_exc
 
 
 def capacity_info(version: int, ec_level: ECLevel | str) -> dict[str, int | str]:

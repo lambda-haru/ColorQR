@@ -28,6 +28,10 @@ class DecodeError(ColorQRError):
     """Raised when decoding an image, grid, or bitstream fails."""
 
 
+class LDPCDecodeError(DecodeError):
+    """Raised when QC-LDPC decoding or CRC verification fails."""
+
+
 class ECLevel(str, Enum):
     """Error correction levels matching ISO/IEC 18004."""
 
@@ -94,14 +98,14 @@ class ColorQRMatrix:
     Attributes:
         version: QR version in 1..40.
         ec_level: Error correction level (L, M, Q, H).
-        masks: Independent mask pattern indices (mask_C, mask_M, mask_Y), each in 0..7.
+        mask_id: Unified mask pattern index (0..127 for standard, 0 for audio).
         cmy: Binary CMY module grid of shape (N, N, 3) with channel order (C, M, Y)
             and values 0 or 1 (dtype uint8).
     """
 
     version: int
     ec_level: ECLevel
-    masks: tuple[int, int, int]
+    mask_id: int
     cmy: NDArray[np.uint8]
     is_audio: bool = False
     rgb_float: NDArray[np.float32] | None = None
@@ -141,7 +145,7 @@ class DecodeResult:
     data: bytes
     version: int
     ec_level: ECLevel
-    masks: tuple[int, int, int]
+    mask_id: int
     modes: tuple[Mode, ...]
     compressed: bool
     corrected_errors: int

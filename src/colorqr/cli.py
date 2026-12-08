@@ -96,7 +96,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         print(
             f"Encoded -> {out_path} "
             f"(V{matrix.version}-{matrix.ec_level.value}, "
-            f"{matrix.size}x{matrix.size} modules, masks={matrix.masks}, "
+            f"{matrix.size}x{matrix.size} modules, mask_id={matrix.mask_id}, "
             f"image={img.width}x{img.height}px)"
         )
     return 0
@@ -174,8 +174,8 @@ def _cmd_decode(args: argparse.Namespace) -> int:
             )
         print(
             f"[info] version={res.version} ec={res.ec_level.value} "
-            f"masks={res.masks} modes={modes_str} compressed={res.compressed} "
-            f"bytes={len(res.data)} rs_errors={res.corrected_errors} "
+            f"mask_id={res.mask_id} modes={modes_str} compressed={res.compressed} "
+            f"bytes={len(res.data)} ecc_errors={res.corrected_errors} "
             f"fmt_bit_errors={res.format_bit_errors}{ext_info}{audio_info}",
             file=sys.stderr if args.raw else sys.stdout,
         )

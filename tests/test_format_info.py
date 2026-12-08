@@ -4,8 +4,11 @@ import pytest
 
 from colorqr.format_info import (
     decode_format_info_channels,
+    decode_unified_format_binary,
+    decode_unified_format_llr,
     decode_version_info,
     encode_format_bits,
+    encode_unified_format_45,
     encode_version_bits,
 )
 from colorqr.types import ECLevel, FormatError
@@ -40,6 +43,30 @@ def test_format_info_rejects_excessive_corruption() -> None:
     bad = c0 ^ 0x7FFF
     with pytest.raises(FormatError):
         decode_format_info_channels(((bad, c0), (c0, c0), (c0, c0)))
+
+
+def test_unified_90bit_format_info_roundtrip_and_soft_ml() -> None:
+    import numpy as np
+
+    for ec in ECLevel:
+        for mask_id in (0, 17, 64, 127):
+            c45 = encode_unified_format_45(ec, mask_id)
+            # Flip 8 bits in copy 1 AND 8 bits in copy 2 (16 errors out of 90 bits, guaranteed <= 16)
+            cor1 = c45 ^ 0x00F0F
+            cor2 = c45 ^ 0xF000F0
+            dec_ec, dec_mask, errs = decode_unified_format_binary(cor1, cor2)
+            assert dec_ec == ec and dec_mask == mask_id and errs == 16
+
+            # Soft ML recovery even with >20 flipped hard signs when magnitudes carry reliability
+            rng = np.random.default_rng(mask_id + ord(ec.value))
+            bits45 = np.array([(c45 >> (44 - i)) & 1 for i in range(45)], dtype=np.float64)
+            true_signs = np.concatenate([1.0 - 2.0 * bits45, 1.0 - 2.0 * bits45])
+            llr90 = true_signs * 3.0
+            # Completely wipe out 22 low-reliability bits with small wrong sign
+            wipe = rng.choice(90, size=22, replace=False)
+            llr90[wipe] = -true_signs[wipe] * 0.4
+            s_ec, s_mask, s_errs = decode_unified_format_llr(llr90)
+            assert s_ec == ec and s_mask == mask_id and s_errs == 22
 
 
 def test_version_info_known_vector_and_roundtrip() -> None:

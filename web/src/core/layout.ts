@@ -2,13 +2,16 @@ import {
   AUDIO_FORMAT_MASK,
   FORMAT_MASK,
   encodeFormatBits,
+  encodeUnifiedFormat45,
   encodeVersionBits,
   formatInfoCoords,
   versionInfoCoords,
 } from "./formatInfo.ts";
+import { SplitMix32 } from "./ldpc.ts";
 import {
   AUDIO_HEADER_MODULE_COUNT,
   AUDIO_PILOT_FLOAT_RGB,
+  CANONICAL_CMY,
   alignmentCenters,
   audioPilotCoords,
   gridSize,
@@ -63,27 +66,110 @@ function drawFinder(
   }
 }
 
+const ALIGN_INNER_DIAG: ReadonlyMap<number, number> = new Map([
+  [(-1 + 2) * 5 + (-1 + 2), 0], // White
+  [(-1 + 2) * 5 + (1 + 2), 3],  // Yellow
+  [(1 + 2) * 5 + (-1 + 2), 1],  // Cyan
+  [(1 + 2) * 5 + (1 + 2), 5],   // Green
+]);
+const ALIGN_OUTER_CORNER: ReadonlyMap<number, number> = new Map([
+  [(-2 + 2) * 5 + (-2 + 2), 7], // Black
+  [(-2 + 2) * 5 + (2 + 2), 6],  // Red
+  [(2 + 2) * 5 + (-2 + 2), 4],  // Blue
+  [(2 + 2) * 5 + (2 + 2), 2],   // Magenta
+]);
+
 function drawAlignment(
   cmy: Uint8Array,
   funcMask: Uint8Array,
   n: number,
   cr: number,
   cc: number,
+  hybridColor = true,
 ): void {
   for (let dr = -2; dr <= 2; dr++) {
     for (let dc = -2; dc <= 2; dc++) {
       const dist = Math.max(Math.abs(dr), Math.abs(dc));
-      const val = dist === 0 || dist === 2 ? 1 : 0;
+      const key = (dr + 2) * 5 + (dc + 2);
       const idx = ((cr + dr) * n + (cc + dc)) * 3;
-      cmy[idx] = val;
-      cmy[idx + 1] = val;
-      cmy[idx + 2] = val;
+      const innerCol = hybridColor ? ALIGN_INNER_DIAG.get(key) : undefined;
+      const outerCol = hybridColor ? ALIGN_OUTER_CORNER.get(key) : undefined;
+      if (innerCol !== undefined) {
+        const rgb = CANONICAL_CMY[innerCol];
+        cmy[idx] = rgb[0];
+        cmy[idx + 1] = rgb[1];
+        cmy[idx + 2] = rgb[2];
+      } else if (outerCol !== undefined) {
+        const rgb = CANONICAL_CMY[outerCol];
+        cmy[idx] = rgb[0];
+        cmy[idx + 1] = rgb[1];
+        cmy[idx + 2] = rgb[2];
+      } else {
+        const val = dist === 0 || dist === 2 ? 1 : 0;
+        cmy[idx] = val;
+        cmy[idx + 1] = val;
+        cmy[idx + 2] = val;
+      }
       funcMask[(cr + dr) * n + (cc + dc)] = 1;
     }
   }
 }
 
-export function buildBaseGrid(version: number): {
+function assignHybridTiming(cmy: Uint8Array, funcMask: Uint8Array, n: number): void {
+  const darkSlots: [number, number][] = [];
+  const lightSlots: [number, number][] = [];
+  for (let i = 8; i < n - 8; i++) {
+    if ((i & 1) === 0) {
+      darkSlots.push([6, i], [i, 6]);
+    } else {
+      lightSlots.push([6, i], [i, 6]);
+    }
+  }
+
+  const darkCycle = [6, 4, 2, 7];
+  const nd = darkSlots.length;
+  for (let idx = 0; idx < nd; idx++) {
+    const [r, c] = darkSlots[idx];
+    let cIdx: number;
+    if (idx < 2 || idx === nd - 1 || (nd >= 8 && idx === nd - 2)) {
+      cIdx = 7;
+    } else {
+      cIdx = darkCycle[(idx - 2) % 4];
+    }
+    const col = CANONICAL_CMY[cIdx];
+    const base = (r * n + c) * 3;
+    cmy[base] = col[0];
+    cmy[base + 1] = col[1];
+    cmy[base + 2] = col[2];
+    funcMask[r * n + c] = 1;
+  }
+
+  const nl = lightSlots.length;
+  const lightCycle = [3, 1, 5, 0];
+  const v1Lights = [0, 3, 1, 5];
+  for (let idx = 0; idx < nl; idx++) {
+    const [r, c] = lightSlots[idx];
+    let cIdx: number;
+    if (nl === 4) {
+      cIdx = v1Lights[idx];
+    } else if (idx < 2 || idx === nl - 1) {
+      cIdx = 0;
+    } else {
+      cIdx = lightCycle[(idx - 2) % 4];
+    }
+    const col = CANONICAL_CMY[cIdx];
+    const base = (r * n + c) * 3;
+    cmy[base] = col[0];
+    cmy[base + 1] = col[1];
+    cmy[base + 2] = col[2];
+    funcMask[r * n + c] = 1;
+  }
+}
+
+export function buildBaseGrid(
+  version: number,
+  hybridColorPilots = true,
+): {
   readonly cmy: Uint8Array;
   readonly funcMask: Uint8Array;
   readonly size: number;
@@ -97,22 +183,26 @@ export function buildBaseGrid(version: number): {
   drawFinder(cmy, funcMask, n, n - 7, 0);
 
   for (const [cr, cc] of alignmentCenters(version)) {
-    drawAlignment(cmy, funcMask, n, cr, cc);
+    drawAlignment(cmy, funcMask, n, cr, cc, hybridColorPilots);
   }
 
-  for (let i = 8; i < n - 8; i++) {
-    const bit = i % 2 === 0 ? 1 : 0;
-    const hIdx = (6 * n + i) * 3;
-    cmy[hIdx] = bit;
-    cmy[hIdx + 1] = bit;
-    cmy[hIdx + 2] = bit;
-    funcMask[6 * n + i] = 1;
+  if (hybridColorPilots) {
+    assignHybridTiming(cmy, funcMask, n);
+  } else {
+    for (let i = 8; i < n - 8; i++) {
+      const bit = i % 2 === 0 ? 1 : 0;
+      const hIdx = (6 * n + i) * 3;
+      cmy[hIdx] = bit;
+      cmy[hIdx + 1] = bit;
+      cmy[hIdx + 2] = bit;
+      funcMask[6 * n + i] = 1;
 
-    const vIdx = (i * n + 6) * 3;
-    cmy[vIdx] = bit;
-    cmy[vIdx + 1] = bit;
-    cmy[vIdx + 2] = bit;
-    funcMask[i * n + 6] = 1;
+      const vIdx = (i * n + 6) * 3;
+      cmy[vIdx] = bit;
+      cmy[vIdx + 1] = bit;
+      cmy[vIdx + 2] = bit;
+      funcMask[i * n + 6] = 1;
+    }
   }
 
   const darkRow = 4 * version + 9;
@@ -189,7 +279,7 @@ export function buildAudioBaseGrid(version: number): {
   readonly funcMask: Uint8Array;
   readonly size: number;
 } {
-  const { cmy, funcMask, size: n } = buildBaseGrid(version);
+  const { cmy, funcMask, size: n } = buildBaseGrid(version, false);
   const rgbFloat = new Float64Array(n * n * 3);
   for (let i = 0; i < rgbFloat.length; i++) {
     rgbFloat[i] = 1 - cmy[i];
@@ -574,10 +664,472 @@ export function evaluateColorOpticalPenalty(
   return score + 4 * h3 + 4 * wy + 2 * bk;
 }
 
-export function packCodewordsToCmyBits(
-  codewords: Uint8Array,
-  numDataModules: number,
-): Uint8Array {
+const CMY_BITS_TO_CANON_IDX = new Uint8Array([0, 3, 2, 6, 1, 5, 4, 7]);
+
+export interface ColorPilotSamples {
+  readonly rows: Int32Array;
+  readonly cols: Int32Array;
+  readonly colorIdx: Uint8Array;
+}
+
+const colorPilotCache = new Map<number, ColorPilotSamples>();
+
+export function colorPilotSamples(version: number): ColorPilotSamples {
+  const cached = colorPilotCache.get(version);
+  if (cached) return cached;
+
+  const { cmy, funcMask, size: n } = buildBaseGrid(version, true);
+  const refMask = new Uint8Array(n * n);
+
+  for (const [top, left] of [
+    [0, 0],
+    [0, n - 7],
+    [n - 7, 0],
+  ] as const) {
+    for (let r = top + 1; r < top + 6; r++) {
+      for (let c = left + 1; c < left + 6; c++) refMask[r * n + c] = 1;
+    }
+  }
+  for (let i = 8; i < n - 8; i++) {
+    refMask[6 * n + i] = 1;
+    refMask[i * n + 6] = 1;
+  }
+  for (const [cr, cc] of alignmentCenters(version)) {
+    for (let r = cr - 2; r <= cr + 2; r++) {
+      for (let c = cc - 2; c <= cc + 2; c++) refMask[r * n + c] = 1;
+    }
+  }
+  refMask[(4 * version + 9) * n + 8] = 1;
+  if (version >= 7) {
+    const [v1, v2] = versionInfoCoords(n);
+    for (const [r, c] of [...v1, ...v2]) refMask[r * n + c] = 1;
+  }
+
+  let count = 0;
+  for (let i = 0; i < n * n; i++) {
+    if (refMask[i] && funcMask[i]) count++;
+  }
+  const rows = new Int32Array(count);
+  const cols = new Int32Array(count);
+  const colorIdx = new Uint8Array(count);
+  let p = 0;
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      const idx = r * n + c;
+      if (refMask[idx] && funcMask[idx]) {
+        const c3 = (cmy[idx * 3] << 2) | (cmy[idx * 3 + 1] << 1) | cmy[idx * 3 + 2];
+        rows[p] = r;
+        cols[p] = c;
+        colorIdx[p] = CMY_BITS_TO_CANON_IDX[c3];
+        p++;
+      }
+    }
+  }
+  const res: ColorPilotSamples = { rows, cols, colorIdx };
+  colorPilotCache.set(version, res);
+  return res;
+}
+
+const sRandomCache = new Map<string, { readonly txToSlot: Int32Array; readonly txChannels: Uint8Array }>();
+
+export function sRandomInterleave3d(
+  version: number,
+  numTxPx: number,
+): { readonly txToSlot: Int32Array; readonly txChannels: Uint8Array } {
+  const key = `${version}-${numTxPx}`;
+  const cached = sRandomCache.get(key);
+  if (cached) return cached;
+
+  const dataIdx = dataModuleIndices(version);
+  if (numTxPx > dataIdx.length) {
+    throw new Error(`numTxPx=${numTxPx} exceeds ${dataIdx.length} modules`);
+  }
+  const n = gridSize(version);
+  const rowsL = new Int32Array(numTxPx);
+  const colsL = new Int32Array(numTxPx);
+  for (let i = 0; i < numTxPx; i++) {
+    const cell = dataIdx[i];
+    rowsL[i] = (cell / n) | 0;
+    colsL[i] = cell % n;
+  }
+
+  const win = Math.min(6, Math.max(1, numTxPx >> 2));
+  const minManh = Math.max(2, Math.min(8, n >> 2));
+  const tries = numTxPx > 4000 ? 4 : 10;
+
+  const chPerms: Int32Array[] = [];
+  for (let ch = 0; ch < 3; ch++) {
+    const seed = (0x494e5433 ^ (version << 8) ^ ch) >>> 0;
+    const rng = new SplitMix32(seed);
+    const perm = new Int32Array(numTxPx);
+    for (let i = 0; i < numTxPx; i++) perm[i] = i;
+
+    for (let i = 0; i < numTxPx; i++) {
+      const rem = numTxPx - i;
+      let j = i + rng.randbelow(rem);
+      if (rem > 20) {
+        const startK = Math.max(0, i - win);
+        for (let t = 0; t < tries; t++) {
+          const cand = perm[j];
+          const rc = rowsL[cand];
+          const cc = colsL[cand];
+          let ok = true;
+          for (let k = startK; k < i; k++) {
+            const pk = perm[k];
+            if (Math.abs(rc - rowsL[pk]) + Math.abs(cc - colsL[pk]) < minManh) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) break;
+          j = i + rng.randbelow(rem);
+        }
+      }
+      const tmp = perm[i];
+      perm[i] = perm[j];
+      perm[j] = tmp;
+    }
+    chPerms.push(perm);
+  }
+
+  const nTx = numTxPx * 3;
+  const txToSlot = new Int32Array(nTx);
+  const txChannels = new Uint8Array(nTx);
+  for (let ch = 0; ch < 3; ch++) {
+    const pArr = chPerms[ch];
+    for (let k = 0; k < numTxPx; k++) {
+      txToSlot[k * 3 + ch] = pArr[k] * 3 + ch;
+      txChannels[k * 3 + ch] = ch;
+    }
+  }
+  const out = { txToSlot, txChannels };
+  sRandomCache.set(key, out);
+  return out;
+}
+
+export function placeUnifiedFormatInfo(
+  cmy: Uint8Array,
+  n: number,
+  ecLevel: ECLevel,
+  maskId: number,
+): void {
+  const c45 = encodeUnifiedFormat45(ecLevel, maskId);
+  const [copy1, copy2] = formatInfoCoords(n);
+  for (let idx = 0; idx < 15; idx++) {
+    const [r1, c1] = copy1[idx];
+    const [r2, c2] = copy2[idx];
+    const b1 = (r1 * n + c1) * 3;
+    const b2 = (r2 * n + c2) * 3;
+    for (let ch = 0; ch < 3; ch++) {
+      const val = Number((c45 >> BigInt(44 - (idx * 3 + ch))) & 1n);
+      cmy[b1 + ch] = val;
+      cmy[b2 + ch] = val;
+    }
+  }
+}
+
+export function readUnifiedFormatBinary(
+  cmy: Uint8Array,
+  n: number,
+): { readonly copy1: bigint; readonly copy2: bigint } {
+  const [copy1Coords, copy2Coords] = formatInfoCoords(n);
+  let v1 = 0n;
+  let v2 = 0n;
+  for (const [r, c] of copy1Coords) {
+    const b = (r * n + c) * 3;
+    for (let ch = 0; ch < 3; ch++) v1 = (v1 << 1n) | BigInt(cmy[b + ch] & 1);
+  }
+  for (const [r, c] of copy2Coords) {
+    const b = (r * n + c) * 3;
+    for (let ch = 0; ch < 3; ch++) v2 = (v2 << 1n) | BigInt(cmy[b + ch] & 1);
+  }
+  return { copy1: v1, copy2: v2 };
+}
+
+export function readUnifiedFormatLlr(llrCmyGrid: Float64Array, n: number): Float64Array {
+  const [copy1Coords, copy2Coords] = formatInfoCoords(n);
+  const llr90 = new Float64Array(90);
+  let pos = 0;
+  for (const [r, c] of copy1Coords) {
+    const b = (r * n + c) * 3;
+    llr90[pos++] = llrCmyGrid[b];
+    llr90[pos++] = llrCmyGrid[b + 1];
+    llr90[pos++] = llrCmyGrid[b + 2];
+  }
+  for (const [r, c] of copy2Coords) {
+    const b = (r * n + c) * 3;
+    llr90[pos++] = llrCmyGrid[b];
+    llr90[pos++] = llrCmyGrid[b + 1];
+    llr90[pos++] = llrCmyGrid[b + 2];
+  }
+  return llr90;
+}
+
+const LF_TRIPLES: readonly (readonly [number, number, number])[] = [
+  [0, 0, 0],
+  [2, 3, 4],
+  [3, 4, 2],
+  [4, 2, 5],
+  [5, 6, 7],
+  [6, 7, 3],
+  [7, 5, 6],
+  [2, 6, 3],
+  [3, 7, 4],
+  [4, 5, 7],
+  [5, 2, 6],
+  [6, 3, 2],
+  [7, 4, 5],
+  [1, 2, 3],
+  [2, 1, 4],
+  [3, 4, 1],
+];
+
+const masks128Cache = new Map<number, Uint8Array>();
+
+export function maskPatterns128(version: number): Uint8Array {
+  const cached = masks128Cache.get(version);
+  if (cached) return cached;
+
+  const n = gridSize(version);
+  const nn = n * n;
+  const lfPats = maskPatterns(version);
+  const tileH = (n + 1) >> 1;
+  const tileW = (n + 1) >> 1;
+
+  const bases = new Uint8Array(8 * nn * 3);
+  const tileBits = new Uint8Array(tileH * tileW * 3);
+  for (let sIdx = 0; sIdx < 8; sIdx++) {
+    const seed = (0x4d534b32 ^ (version << 8) ^ sIdx) >>> 0;
+    const rng = new SplitMix32(seed);
+    for (let tr = 0; tr < tileH; tr++) {
+      for (let tc = 0; tc < tileW; tc++) {
+        const v = rng.nextU32();
+        const tb = (tr * tileW + tc) * 3;
+        tileBits[tb] = v & 1;
+        tileBits[tb + 1] = (v >> 1) & 1;
+        tileBits[tb + 2] = (v >> 2) & 1;
+      }
+    }
+    const bOff = sIdx * nn * 3;
+    for (let r = 0; r < n; r++) {
+      const tr = r >> 1;
+      for (let c = 0; c < n; c++) {
+        const tc = c >> 1;
+        const tb = (tr * tileW + tc) * 3;
+        const dst = bOff + (r * n + c) * 3;
+        bases[dst] = tileBits[tb];
+        bases[dst + 1] = tileBits[tb + 1];
+        bases[dst + 2] = tileBits[tb + 2];
+      }
+    }
+  }
+
+  // Packed (128 * nn) byte array storing (C<<2 | M<<1 | Y) bitmask codes cleanly (3x less memory & faster!)
+  const out = new Uint8Array(128 * nn);
+  for (let sIdx = 0; sIdx < 8; sIdx++) {
+    const bOff = sIdx * nn * 3;
+    for (let lIdx = 0; lIdx < 16; lIdx++) {
+      const [mc, mm, my] = LF_TRIPLES[lIdx];
+      const patC = lfPats[mc];
+      const patM = lfPats[mm];
+      const patY = lfPats[my];
+      const mOff = (sIdx * 16 + lIdx) * nn;
+      for (let i = 0; i < nn; i++) {
+        const i3 = bOff + i * 3;
+        const c = bases[i3] ^ patC[i];
+        const m = bases[i3 + 1] ^ patM[i];
+        const y = bases[i3 + 2] ^ patY[i];
+        out[mOff + i] = (c << 2) | (m << 1) | y;
+      }
+    }
+  }
+  masks128Cache.set(version, out);
+  return out;
+}
+
+export function selectBestMaskAndApply(
+  baseCmy: Uint8Array,
+  funcMask: Uint8Array,
+  n: number,
+  ecLevel: ECLevel,
+  forcedMaskId: number | null = null,
+): { readonly cmy: Uint8Array; readonly maskId: number } {
+  const version = ((n - 21) >> 2) + 1;
+  const pats128 = maskPatterns128(version);
+  const nn = n * n;
+
+  if (forcedMaskId !== null) {
+    if (forcedMaskId < 0 || forcedMaskId > 127 || !Number.isInteger(forcedMaskId)) {
+      throw new Error(`maskId must be in 0..127, got ${forcedMaskId}`);
+    }
+    const out = new Uint8Array(baseCmy);
+    const mOff = forcedMaskId * nn;
+    for (let i = 0; i < nn; i++) {
+      if (funcMask[i] === 0) {
+        const mc = pats128[mOff + i];
+        const i3 = i * 3;
+        out[i3] ^= (mc >> 2) & 1;
+        out[i3 + 1] ^= (mc >> 1) & 1;
+        out[i3 + 2] ^= mc & 1;
+      }
+    }
+    placeUnifiedFormatInfo(out, n, ecLevel, forcedMaskId);
+    return { cmy: out, maskId: forcedMaskId };
+  }
+
+  let dataCount = 0;
+  for (let i = 0; i < nn; i++) {
+    if (funcMask[i] === 0) dataCount++;
+  }
+  const dataIdx = new Int32Array(dataCount);
+  const baseC = new Uint8Array(nn);
+  let dp = 0;
+  for (let i = 0; i < nn; i++) {
+    const i3 = i * 3;
+    baseC[i] = (baseCmy[i3] << 2) | (baseCmy[i3 + 1] << 1) | baseCmy[i3 + 2];
+    if (funcMask[i] === 0) dataIdx[dp++] = i;
+  }
+
+  const edgeP1: number[] = [];
+  const edgeP2: number[] = [];
+  for (let r = 0; r < n; r++) {
+    const ro = r * n;
+    for (let c = 0; c < n; c++) {
+      const idx = ro + c;
+      if (funcMask[idx] === 0 && c + 1 < n && funcMask[idx + 1] === 0) {
+        edgeP1.push(idx);
+        edgeP2.push(idx + 1);
+      }
+    }
+  }
+  for (let r = 0; r < n - 1; r++) {
+    const ro = r * n;
+    for (let c = 0; c < n; c++) {
+      const idx = ro + c;
+      if (funcMask[idx] === 0 && funcMask[idx + n] === 0) {
+        edgeP1.push(idx);
+        edgeP2.push(idx + n);
+      }
+    }
+  }
+  const p1 = Int32Array.from(edgeP1);
+  const p2 = Int32Array.from(edgeP2);
+  const numEdges = p1.length;
+  const idealCount = dataCount * 0.125;
+
+  const scores = new Float64Array(128);
+  const hist = new Int32Array(8);
+
+  for (let m = 0; m < 128; m++) {
+    const mOff = m * nn;
+    hist.fill(0);
+    for (let i = 0; i < dataCount; i++) {
+      const cell = dataIdx[i];
+      hist[baseC[cell] ^ pats128[mOff + cell]]++;
+    }
+    let sumSq = 0;
+    for (let k = 0; k < 8; k++) {
+      const d = hist[k] - idealCount;
+      sumSq += d * d;
+    }
+    const histPen = Math.trunc(sumSq / 8.0);
+
+    let h3 = 0;
+    let h2 = 0;
+    let wy = 0;
+    let bk = 0;
+    let mFlips = 0;
+    for (let e = 0; e < numEdges; e++) {
+      const a = p1[e];
+      const b = p2[e];
+      const c1 = baseC[a] ^ pats128[mOff + a];
+      const c2 = baseC[b] ^ pats128[mOff + b];
+      const xd = c1 ^ c2;
+      if (xd === 7) h3++;
+      else if (xd === 3 || xd === 5 || xd === 6) h2++;
+      else if (xd === 1) {
+        const bothCm = (c1 & c2) & 6;
+        if (bothCm === 0) wy++;
+        else if (bothCm === 6) bk++;
+      }
+      if ((xd >> 1) & 1) mFlips++;
+    }
+    scores[m] = 8 * h3 + 3 * h2 + 6 * wy + 3 * bk + mFlips + 2 * histPen;
+  }
+
+  // Stable sort indices ascending and refine top-16 with M-plane false finders & long runs
+  const indices = Array.from({ length: 128 }, (_, i) => i).sort((a, b) =>
+    scores[a] !== scores[b] ? scores[a] - scores[b] : a - b,
+  );
+  let bestScore = Infinity;
+  let bestMaskId = 0;
+  const mPlane = new Uint8Array(nn);
+
+  for (let r = 0; r < 16; r++) {
+    const m = indices[r];
+    const mOff = m * nn;
+    for (let i = 0; i < nn; i++) {
+      const mBase = (baseC[i] >> 1) & 1;
+      const mMask = funcMask[i] === 0 ? (pats128[mOff + i] >> 1) & 1 : 0;
+      mPlane[i] = mBase ^ mMask;
+    }
+    const lumaFf = countFalseFindersPlane(mPlane, n);
+    let longRuns = 0;
+    // Count horizontal and vertical runs >= 6 inside data region identically to Python _long_runs_1d
+    for (let row = 0; row < n; row++) {
+      const ro = row * n;
+      let runVal = 2;
+      let runLen = 0;
+      for (let col = 0; col < n; col++) {
+        const idx = ro + col;
+        const v = funcMask[idx] === 0 ? mPlane[idx] : 2;
+        if (v === runVal) runLen++;
+        else {
+          if (runLen >= 6 && runVal !== 2) longRuns += runLen - 5;
+          runVal = v;
+          runLen = 1;
+        }
+      }
+      if (runLen >= 6 && runVal !== 2) longRuns += runLen - 5;
+    }
+    for (let col = 0; col < n; col++) {
+      let runVal = 2;
+      let runLen = 0;
+      for (let row = 0; row < n; row++) {
+        const idx = row * n + col;
+        const v = funcMask[idx] === 0 ? mPlane[idx] : 2;
+        if (v === runVal) runLen++;
+        else {
+          if (runLen >= 6 && runVal !== 2) longRuns += runLen - 5;
+          runVal = v;
+          runLen = 1;
+        }
+      }
+      if (runLen >= 6 && runVal !== 2) longRuns += runLen - 5;
+    }
+    const total = scores[m] + 40 * lumaFf + 8 * longRuns;
+    if (total < bestScore) {
+      bestScore = total;
+      bestMaskId = m;
+    }
+  }
+
+  const out = new Uint8Array(baseCmy);
+  const bestOff = bestMaskId * nn;
+  for (let i = 0; i < nn; i++) {
+    if (funcMask[i] === 0) {
+      const mc = pats128[bestOff + i];
+      const i3 = i * 3;
+      out[i3] ^= (mc >> 2) & 1;
+      out[i3 + 1] ^= (mc >> 1) & 1;
+      out[i3 + 2] ^= mc & 1;
+    }
+  }
+  placeUnifiedFormatInfo(out, n, ecLevel, bestMaskId);
+  return { cmy: out, maskId: bestMaskId };
+}
+
+export function packCodewordsToCmyBits(codewords: Uint8Array, numDataModules: number): Uint8Array {
   const neededBits = numDataModules * 3;
   if (codewords.length * 8 > neededBits) {
     throw new Error(`Codewords (${codewords.length * 8} bits) exceed ${neededBits} module bits`);

@@ -222,11 +222,13 @@ function generatePhoneCameraFrame(
     readonly barrelK1?: number;
     readonly bg?: number;
     readonly clutterStripes?: boolean;
+    readonly jpegQuality?: number;
   },
 ): { readonly rgba: Uint8ClampedArray; readonly width: number; readonly height: number } {
   const cmyB64 = Buffer.from(cmy).toString("base64");
   const script = `
-import json, sys, base64, numpy as np, cv2
+import json, sys, base64, io, numpy as np, cv2
+from PIL import Image
 n = int(sys.argv[1]); opts = json.loads(sys.argv[2])
 cmy = np.frombuffer(base64.b64decode(sys.argv[3]), dtype=np.uint8).reshape((n, n, 3))
 rgb = ((1 - cmy) * 255).astype(np.uint8)
@@ -279,6 +281,12 @@ if k1 != 0.0:
 
 if opts["blurSigma"] > 0:
     canvas = cv2.GaussianBlur(canvas, (0, 0), sigmaX=opts["blurSigma"])
+jq = opts.get("jpegQuality")
+if jq is not None:
+    buf = io.BytesIO()
+    Image.fromarray(canvas).save(buf, format="JPEG", quality=int(jq))
+    buf.seek(0)
+    canvas = np.array(Image.open(buf).convert("RGB"))
 rgba = cv2.cvtColor(canvas, cv2.COLOR_RGB2RGBA)
 print(json.dumps({
   "width": W,
@@ -467,6 +475,7 @@ test("scanRgbaFrameWithHint returns accurate zoom hint for overly blurred distan
     tiltX: 0.02,
     tiltY: 0.02,
     blurSigma: 0.95,
+    jpegQuality: 55,
     bg: 40,
   });
 

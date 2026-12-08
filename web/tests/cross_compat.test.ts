@@ -23,7 +23,7 @@ function runPythonJson(script: string, args: string[] = []): unknown {
   return JSON.parse(out);
 }
 
-test("Python and TypeScript produce bit-for-bit identical masks and CMY matrices", async () => {
+test("Python and TypeScript produce bit-for-bit identical mask_id and CMY matrices", async () => {
   const cases = [
     { text: "Hello ColorQR 日本語12345", ec: "M", compress: "off" as const },
     { text: "123456789012345HTTPS://COLORQR.DEV/日本語文字列😀abc987654321098", ec: "Q", compress: "off" as const },
@@ -39,12 +39,12 @@ m = encode_matrix(sys.argv[1], ec_level=sys.argv[2], compress=sys.argv[3])
 print(json.dumps({
   "version": m.version,
   "size": m.size,
-  "masks": list(m.masks),
+  "mask_id": m.mask_id,
   "cmy_b64": base64.b64encode(m.cmy.tobytes()).decode("ascii"),
 }))
 `,
       [tc.text, tc.ec, tc.compress],
-    ) as { version: number; size: number; masks: number[]; cmy_b64: string };
+    ) as { version: number; size: number; mask_id: number; cmy_b64: string };
 
     const tsMat = await encodeMatrix(tc.text, {
       ecLevel: tc.ec as ECLevel,
@@ -54,7 +54,7 @@ print(json.dumps({
     assert.equal(tsMat.version, pyRes.version);
     assert.equal(tsMat.size, pyRes.size);
     if (tc.compress === "off") {
-      assert.deepEqual(Array.from(tsMat.masks), pyRes.masks);
+      assert.equal(tsMat.maskId, pyRes.mask_id);
       const pyCmy = new Uint8Array(Buffer.from(pyRes.cmy_b64, "base64"));
       assert.deepEqual(tsMat.cmy, pyCmy);
     } else {
@@ -82,14 +82,14 @@ n = int(sys.argv[1])
 raw = base64.b64decode(sys.argv[2])
 arr = np.frombuffer(raw, dtype=np.uint8).reshape((n, n, 3))
 res = decode_matrix(arr)
-print(json.dumps({"text": res.text, "version": res.version, "masks": list(res.masks)}))
+print(json.dumps({"text": res.text, "version": res.version, "mask_id": res.mask_id}))
 `,
     [String(tsMat.size), cmyB64],
-  ) as { text: string; version: number; masks: number[] };
+  ) as { text: string; version: number; mask_id: number };
 
   assert.equal(pyDecoded.text, payload);
   assert.equal(pyDecoded.version, tsMat.version);
-  assert.deepEqual(pyDecoded.masks, Array.from(tsMat.masks));
+  assert.equal(pyDecoded.mask_id, tsMat.maskId);
 
   // Python -> TS (including zlib compressed)
   const pyEncoded = runPythonJson(
@@ -122,7 +122,7 @@ print(json.dumps({
   "expected_text": py_res.text,
   "expected_version": py_res.version,
   "expected_ec": py_res.ec_level.value,
-  "expected_masks": list(py_res.masks),
+  "expected_mask_id": py_res.mask_id,
   "width": rgba_img.width,
   "height": rgba_img.height,
   "rgba_b64": base64.b64encode(rgba_img.tobytes()).decode("ascii"),
@@ -131,7 +131,7 @@ print(json.dumps({
     expected_text: string;
     expected_version: number;
     expected_ec: string;
-    expected_masks: number[];
+    expected_mask_id: number;
     width: number;
     height: number;
     rgba_b64: string;
@@ -144,7 +144,7 @@ print(json.dumps({
   assert.equal(scan.result.version, data.expected_version);
   assert.equal(scan.result.ecLevel, data.expected_ec);
   assert.equal(scan.result.extension, null);
-  assert.deepEqual(Array.from(scan.result.masks), data.expected_masks);
+  assert.equal(scan.result.maskId, data.expected_mask_id);
 });
 
 test("Python and TypeScript cross-decode Mode.META extension metadata identically", async () => {
@@ -161,12 +161,12 @@ m = encode_matrix(raw, ec_level="M", compress="off", extension="png")
 print(json.dumps({
   "version": m.version,
   "size": m.size,
-  "masks": list(m.masks),
+  "mask_id": m.mask_id,
   "cmy_b64": base64.b64encode(m.cmy.tobytes()).decode("ascii"),
 }))
 `,
     [payloadB64],
-  ) as { version: number; size: number; masks: number[]; cmy_b64: string };
+  ) as { version: number; size: number; mask_id: number; cmy_b64: string };
 
   const tsMatOff = await encodeMatrix(payload, {
     ecLevel: ECLevel.M,
@@ -175,7 +175,7 @@ print(json.dumps({
   });
   assert.equal(tsMatOff.version, pyEncOff.version);
   assert.equal(tsMatOff.size, pyEncOff.size);
-  assert.deepEqual(Array.from(tsMatOff.masks), pyEncOff.masks);
+  assert.equal(tsMatOff.maskId, pyEncOff.mask_id);
   assert.deepEqual(tsMatOff.cmy, new Uint8Array(Buffer.from(pyEncOff.cmy_b64, "base64")));
 
   // Bidirectional decode for both compress="off" and compress="on" with extension="png"

@@ -1,6 +1,9 @@
-"""BCH(15,5) per-channel Format Info and BCH(18,6) monochrome Version Info."""
+"""BCH(15,5) Audio Format Info, Unified (45,9)x2 ColorQR Format Info, and Version Info."""
 
 from __future__ import annotations
+
+import numpy as np
+from numpy.typing import NDArray
 
 from colorqr.types import ECLevel, FormatError
 
@@ -11,10 +14,26 @@ EC_TO_BITS: dict[ECLevel, int] = {
     ECLevel.Q: 0b11,
     ECLevel.H: 0b10,
 }
+_BITS_TO_EC: dict[int, ECLevel] = {v: k for k, v in EC_TO_BITS.items()}
 
 _FORMAT_POLY = 0x537
 _FORMAT_MASK = 0x5412
-AUDIO_FORMAT_MASK = 0x2B2A  # Balanced coset (d_min >= 5 per copy / 30 bits across 3 channels)
+AUDIO_FORMAT_MASK = 0x2B2A  # Balanced coset for Continuous Audio ColorQR
+
+# Optimized systematic (45, 9) linear code generators (d_min = 17 per 45b copy, 34 over 90b)
+# Encodes data9 = (EC_TO_BITS[ec] << 7) | mask_id (mask_id in 0..127).
+_UNIFIED_FORMAT_GEN45: tuple[int, ...] = (
+    0x100A882E627B,
+    0x0809C104FB19,
+    0x0403356CBF2B,
+    0x020DC47C90F4,
+    0x0103B61467E8,
+    0x008A2FF0027C,
+    0x0044A7B6BE79,
+    0x0028E0F76D3F,
+    0x00103CA3C475,
+)
+_UNIFIED_FORMAT_MASK45 = 0x0370CFC13955
 
 _VERSION_POLY = 0x1F25
 
@@ -100,20 +119,131 @@ def decode_format_info_channels(
     return best_ec, best_masks, best_total_dist
 
 
+def encode_unified_format_45(ec_level: ECLevel, mask_id: int) -> int:
+    """Encode (ec_level, mask_id in 0..127) into 45-bit high-distance codeword."""
+    if not (0 <= mask_id <= 127):
+        raise ValueError(f"mask_id must be in 0..127, got {mask_id}")
+    data9 = (EC_TO_BITS[ec_level] << 7) | mask_id
+    c45 = _UNIFIED_FORMAT_MASK45
+    for b in range(9):
+        if (data9 >> b) & 1:
+            c45 ^= _UNIFIED_FORMAT_GEN45[b]
+    return c45
+
+
+def _build_unified_table() -> tuple[tuple[int, ...], NDArray[np.float64]]:
+    codes: list[int] = []
+    signs = np.empty((512, 45), dtype=np.float64)
+    for data9 in range(512):
+        c45 = _UNIFIED_FORMAT_MASK45
+        for b in range(9):
+            if (data9 >> b) & 1:
+                c45 ^= _UNIFIED_FORMAT_GEN45[b]
+        codes.append(c45)
+        for bit_pos in range(45):
+            bit = (c45 >> (44 - bit_pos)) & 1
+            signs[data9, bit_pos] = -1.0 if bit else 1.0
+    return tuple(codes), signs
+
+
+_UNIFIED_CODES45, _UNIFIED_SIGNS45 = _build_unified_table()
+
+
+def decode_unified_format_llr(
+    llr90: NDArray[np.float64],
+    *,
+    hard_mode: bool = False,
+) -> tuple[ECLevel, int, int]:
+    """Decode unified 90-bit Format Info using soft Maximum Likelihood over 512 codewords."""
+    if llr90.size != 90:
+        raise FormatError(f"Expected 90 Format Info LLRs, got {llr90.size}")
+
+    clipped = np.clip(llr90, -12.0, 12.0)
+    energy = float(np.sum(np.abs(clipped)))
+    combined45 = clipped[:45] + clipped[45:]
+    scores = _UNIFIED_SIGNS45 @ combined45
+
+    order = np.argsort(scores)
+    best_idx = int(order[-1])
+    best_score = float(scores[best_idx])
+    second_score = float(scores[int(order[-2])])
+
+    hard_bits = (llr90 < 0.0).astype(np.float64)
+    best_bits = (1.0 - _UNIFIED_SIGNS45[best_idx]) * 0.5
+    bit_errs = int(np.count_nonzero(hard_bits[:45] != best_bits)) + int(
+        np.count_nonzero(hard_bits[45:] != best_bits)
+    )
+
+    if hard_mode:
+        # d_min = 34 across 90 bits -> up to 16 unconditionally unique; allow 17..18 if strict gap
+        if bit_errs > 18 or (bit_errs >= 17 and (best_score - second_score) < 6.0):
+            raise FormatError(
+                f"Unable to decode unified format info reliably (bit_errors={bit_errs})"
+            )
+    else:
+        norm_score = best_score / max(energy, 1e-9)
+        norm_margin = (best_score - second_score) / max(energy, 1e-9)
+        if energy < 4.0 or bit_errs > 27 or norm_score < 0.40 or norm_margin < 0.05:
+            raise FormatError(
+                f"Unable to decode unified format info reliably (soft bit_errors={bit_errs}, norm={norm_score:.2f})"
+            )
+
+    ec_bits = (best_idx >> 7) & 0b11
+    mask_id = best_idx & 0x7F
+    return _BITS_TO_EC[ec_bits], mask_id, bit_errs
+
+
+def decode_unified_format_binary(copy1_45: int, copy2_45: int) -> tuple[ECLevel, int, int]:
+    """Decode unified 90-bit Format Info from two packed 45-bit integer copies."""
+    llr = np.empty(90, dtype=np.float64)
+    for i in range(45):
+        shift = 44 - i
+        llr[i] = -1.0 if ((copy1_45 >> shift) & 1) else 1.0
+        llr[45 + i] = -1.0 if ((copy2_45 >> shift) & 1) else 1.0
+    return decode_unified_format_llr(llr, hard_mode=True)
+
+
+def try_decode_audio_format_samples(
+    channel_pairs: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
+) -> tuple[ECLevel, tuple[int, int, int], int] | None:
+    """Return Audio format decode if samples match AUDIO_FORMAT_MASK closely, else None."""
+    try:
+        ec, masks, total_dist = decode_format_info_channels(
+            channel_pairs, format_mask=AUDIO_FORMAT_MASK
+        )
+    except FormatError:
+        return None
+    if masks != (0, 0, 0) and total_dist > 8:
+        return None
+    # Verify closer to Audio than Unified Standard 90-bit format
+    copy1_45 = 0
+    copy2_45 = 0
+    for idx in range(15):
+        shift = 14 - idx
+        c1 = ((channel_pairs[0][0] >> shift) & 1) << 2 | ((channel_pairs[1][0] >> shift) & 1) << 1 | ((channel_pairs[2][0] >> shift) & 1)
+        c2 = ((channel_pairs[0][1] >> shift) & 1) << 2 | ((channel_pairs[1][1] >> shift) & 1) << 1 | ((channel_pairs[2][1] >> shift) & 1)
+        copy1_45 = (copy1_45 << 3) | c1
+        copy2_45 = (copy2_45 << 3) | c2
+    try:
+        _, _, std_dist = decode_unified_format_binary(copy1_45, copy2_45)
+        if std_dist <= total_dist:
+            return None
+    except FormatError:
+        pass
+    return ec, masks, total_dist
+
+
 def decode_format_info_auto(
     channel_pairs: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
 ) -> tuple[ECLevel, tuple[int, int, int], int, bool]:
-    """Try standard (0x5412) and audio-float (0x2BED) format masks automatically."""
-    try:
-        ec, masks, dist = decode_format_info_channels(
-            channel_pairs, format_mask=_FORMAT_MASK
-        )
-        return ec, masks, dist, False
-    except FormatError:
-        ec, masks, dist = decode_format_info_channels(
-            channel_pairs, format_mask=AUDIO_FORMAT_MASK
-        )
-        return ec, masks, dist, True
+    """Try legacy/audio format masks cleanly, prioritizing Float Audio vs Standard."""
+    aud = try_decode_audio_format_samples(channel_pairs)
+    if aud is not None:
+        return aud[0], aud[1], aud[2], True
+    ec, masks, dist = decode_format_info_channels(
+        channel_pairs, format_mask=_FORMAT_MASK
+    )
+    return ec, masks, dist, False
 
 
 def encode_version_bits(version: int) -> int:

@@ -186,17 +186,18 @@ px_u8 = np.rint(np.clip(m.audio_pixels, 0.0, 1.0) * 255.0).astype(np.uint8)
 print(json.dumps({
   "version": m.version,
   "size": m.size,
-  "masks": list(m.masks),
+  "mask_id": m.mask_id,
   "px_b64": base64.b64encode(px_u8.tobytes()).decode("ascii"),
 }))
 `,
       [pcmB64, profile],
-    ) as { version: number; size: number; masks: number[]; px_b64: string };
+    ) as { version: number; size: number; mask_id: number; px_b64: string };
 
     const tsMat = encodeAudioMatrix(pcm, 8000, { ecLevel: ECLevel.M, profile, subPx: 10 });
     assert.equal(tsMat.version, pyRes.version);
     assert.equal(tsMat.size, pyRes.size);
-    assert.deepEqual(Array.from(tsMat.masks), [0, 0, 0]);
+    assert.equal(tsMat.maskId, 0);
+    assert.equal(pyRes.mask_id, 0);
     assert.ok(tsMat.audioPixels);
 
     // Also test RS header bit-exactness directly

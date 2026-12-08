@@ -128,7 +128,7 @@ def test_continuous_1px_matrix_and_png_high_snr_roundtrip() -> None:
     ):
         mat = encode_audio_matrix(pcm, 16000, profile=prof, sub_px=10)
         assert mat.is_audio
-        assert mat.masks == (0, 0, 0)
+        assert mat.mask_id == 0
         assert mat.audio_pixels is not None
         assert mat.audio_sub_px == 10
 

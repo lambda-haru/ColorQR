@@ -33,6 +33,13 @@ export class DecodeError extends ColorQRError {
   }
 }
 
+export class LDPCDecodeError extends DecodeError {
+  constructor(message: string) {
+    super(message);
+    this.name = "LDPCDecodeError";
+  }
+}
+
 export const ECLevel = {
   L: "L",
   M: "M",
@@ -106,7 +113,7 @@ export function modeName(mode: Mode): string {
 export interface ColorQRMatrix {
   readonly version: number;
   readonly ecLevel: ECLevel;
-  readonly masks: readonly [number, number, number];
+  readonly maskId: number;
   readonly size: number;
   /** Row-major (size * size * 3) binary CMY values (0 or 1), channel order (C, M, Y). */
   readonly cmy: Uint8Array;
@@ -134,7 +141,7 @@ export interface DecodeResult {
   readonly text: string | null;
   readonly version: number;
   readonly ecLevel: ECLevel;
-  readonly masks: readonly [number, number, number];
+  readonly maskId: number;
   readonly modes: readonly Mode[];
   readonly compressed: boolean;
   readonly correctedErrors: number;

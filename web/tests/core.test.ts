@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { decodeMatrix, encodeMatrix } from "../src/core/codec.ts";
+import { decodeMatrix, decodeRgbGrid, encodeMatrix } from "../src/core/codec.ts";
 import {
   decodeDataCodewords,
   decodeMetaTlv,
@@ -12,19 +12,20 @@ import {
 } from "../src/core/dataEncoding.ts";
 import {
   decodeFormatInfoChannels,
+  decodeUnifiedFormatBinary,
+  decodeUnifiedFormatLlr,
   decodeVersionInfo,
   encodeFormatBits,
+  encodeUnifiedFormat45,
   encodeVersionBits,
 } from "../src/core/formatInfo.ts";
 import {
   buildBaseGrid,
+  colorPilotSamples,
   dataModuleIndices,
-  evaluateColorOpticalPenalty,
-  maskPatterns,
-  packCodewordsToCmyBits,
-  placeFormatInfoPlane,
-  selectBestMasksAndApply,
+  maskPatterns128,
 } from "../src/core/layout.ts";
+import { getLdpcSpec } from "../src/core/ldpc.ts";
 import {
   rsDecodeBlock,
   rsDeinterleaveAndDecode,
@@ -36,6 +37,7 @@ import {
   CapacityError,
   DecodeError,
   ECLevel,
+  LDPCDecodeError,
   MetaTag,
   Mode,
   ReedSolomonError,
@@ -109,6 +111,25 @@ test("BCH format info (per-channel) and version info roundtrip", () => {
   const v35 = encodeVersionBits(35);
   const dv = decodeVersionInfo([v35 ^ 0b11, v35, v35 ^ 0b100, v35, v35, v35], 35);
   assert.equal(dv.version, 35);
+
+  // Unified 90-bit Soft ML Format Info roundtrip & corruption tolerance
+  const c45 = encodeUnifiedFormat45(ECLevel.Q, 93);
+  const decU = decodeUnifiedFormatBinary(c45 ^ 0x00f0fn, c45 ^ 0xf000f0n);
+  assert.equal(decU.ecLevel, ECLevel.Q);
+  assert.equal(decU.maskId, 93);
+  assert.equal(decU.totalBitErrors, 16);
+
+  const llr90 = new Float64Array(90);
+  for (let i = 0; i < 45; i++) {
+    const bit = Number((c45 >> BigInt(44 - i)) & 1n);
+    const v = bit ? -3.0 : 3.0;
+    llr90[i] = v;
+    llr90[45 + i] = v;
+  }
+  for (let i = 0; i < 20; i++) llr90[i * 4] = -llr90[i * 4] * 0.15;
+  const softDec = decodeUnifiedFormatLlr(llr90);
+  assert.equal(softDec.ecLevel, ECLevel.Q);
+  assert.equal(softDec.maskId, 93);
 });
 
 test("multi-mode DP segmentation, zlib auto/on/off, and capacity overflow", async () => {
@@ -137,86 +158,40 @@ test("multi-mode DP segmentation, zlib auto/on/off, and capacity overflow", asyn
   );
 });
 
-test("custom low-frequency 8 masks & fast 512-combo search matches exact brute force", async () => {
+test("128 unified masks, 8-color hybrid pilots, and all-zero balance safety", async () => {
   const version = 3;
   const n = gridSize(version);
-  const pats = maskPatterns(version);
-  assert.equal(pats.length, 8);
+  const pats128 = maskPatterns128(version);
+  assert.equal(pats128.length, 128 * n * n);
 
-  for (let r = 0; r < n; r++) {
-    for (let c = 0; c < n; c++) {
-      const i = r * n + c;
-      assert.equal(pats[0][i], 0);
-      assert.equal(pats[1][i], 1);
-      assert.equal(pats[2][i], ((Math.floor(r / 2) + Math.floor(c / 2)) % 2 === 0 ? 1 : 0));
-      assert.equal(pats[3][i], ((Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0 ? 1 : 0));
-      assert.equal(pats[4][i], ((Math.floor(r / 3) + Math.floor(c / 2)) % 2 === 0 ? 1 : 0));
-      assert.equal(pats[5][i], ((Math.floor(r / 4) + Math.floor(c / 4)) % 2 === 0 ? 1 : 0));
-      assert.equal(pats[6][i], (Math.floor(r / 2) % 2 === 0 ? 1 : 0));
-      assert.equal(pats[7][i], (Math.floor(c / 2) % 2 === 0 ? 1 : 0));
+  const pilots = colorPilotSamples(version);
+  const seen = new Set<number>();
+  for (let i = 0; i < pilots.colorIdx.length; i++) seen.add(pilots.colorIdx[i]);
+  assert.equal(seen.size, 8);
+
+  const zeros = new Uint8Array(50);
+  const mat = await encodeMatrix(zeros, { ecLevel: ECLevel.M, compress: "off" });
+  assert.ok(mat.maskId >= 0 && mat.maskId <= 127);
+  const { funcMask } = buildBaseGrid(mat.version, true);
+  const hist = new Int32Array(8);
+  let total = 0;
+  for (let i = 0; i < mat.size * mat.size; i++) {
+    if (funcMask[i] === 0) {
+      const c = (mat.cmy[i * 3] << 2) | (mat.cmy[i * 3 + 1] << 1) | mat.cmy[i * 3 + 2];
+      hist[c]++;
+      total++;
     }
   }
-
-  const enc = await selectVersionAndEncodeData(
-    "ColorQR V3 Mask Equivalence 日本語 123456",
-    ECLevel.M,
-    version,
-    "off",
-  );
-  const spec = getRSSpec(version, ECLevel.M);
-  const cw = rsEncodeAndInterleave(enc.codewords, spec);
-  const { cmy: baseCmy, funcMask } = buildBaseGrid(version);
-  const indices = dataModuleIndices(version);
-  const bits = packCodewordsToCmyBits(cw, indices.length);
-  for (let i = 0; i < indices.length; i++) {
-    baseCmy[indices[i] * 3] = bits[i * 3];
-    baseCmy[indices[i] * 3 + 1] = bits[i * 3 + 1];
-    baseCmy[indices[i] * 3 + 2] = bits[i * 3 + 2];
+  for (let k = 0; k < 8; k++) {
+    const ratio = hist[k] / total;
+    assert.ok(ratio >= 0.08 && ratio <= 0.17, `Color ${k} ratio out of balance: ${ratio}`);
   }
-
-  const fast = selectBestMasksAndApply(baseCmy, funcMask, n, ECLevel.M);
-  const fastScore = evaluateColorOpticalPenalty(fast.cmy, funcMask, n);
-
-  const chPlanes: Uint8Array[][] = [[], [], []];
-  for (let ch = 0; ch < 3; ch++) {
-    for (let m = 0; m < 8; m++) {
-      const p = new Uint8Array(n * n);
-      for (let i = 0; i < n * n; i++) {
-        p[i] = baseCmy[i * 3 + ch] ^ (funcMask[i] === 0 ? pats[m][i] : 0);
-      }
-      placeFormatInfoPlane(p, n, ECLevel.M, m);
-      chPlanes[ch].push(p);
-    }
-  }
-
-  let bestScore = Number.MAX_SAFE_INTEGER;
-  let bestMasks = [0, 0, 0];
-  const cand = new Uint8Array(n * n * 3);
-  for (let mc = 0; mc < 8; mc++) {
-    for (let mm = 0; mm < 8; mm++) {
-      for (let my = 0; my < 8; my++) {
-        for (let i = 0; i < n * n; i++) {
-          cand[i * 3] = chPlanes[0][mc][i];
-          cand[i * 3 + 1] = chPlanes[1][mm][i];
-          cand[i * 3 + 2] = chPlanes[2][my][i];
-        }
-        const sc = evaluateColorOpticalPenalty(cand, funcMask, n);
-        if (sc < bestScore) {
-          bestScore = sc;
-          bestMasks = [mc, mm, my];
-        }
-      }
-    }
-  }
-
-  assert.equal(fastScore, bestScore);
-  assert.deepEqual(fast.masks, bestMasks);
 });
 
-test("encode/decode matrix across V1, V7, V27, V40 and heavy Yellow-only noise", async () => {
+test("encode/decode QC-LDPC across V1, V7, V27, V40, 100% Yellow wipeout, and soft RGB stress", async () => {
   for (const version of [1, 7, 27, 40]) {
-    const spec = getRSSpec(version, ECLevel.M);
-    const len = Math.max(1, Math.floor(spec.totalDataCodewords * 0.6));
+    const spec = getLdpcSpec(version, ECLevel.M);
+    const len = Math.max(1, Math.floor(spec.dataBytes * 0.6));
     const payload = new Uint8Array(len);
     for (let i = 0; i < len; i++) payload[i] = (i * 53 + version) & 0xff;
 
@@ -228,21 +203,59 @@ test("encode/decode matrix across V1, V7, V27, V40 and heavy Yellow-only noise",
     assert.equal(matrix.version, version);
     const res = await decodeMatrix(matrix.cmy, matrix.size);
     assert.deepEqual(res.data, payload);
-    assert.deepEqual(res.masks, matrix.masks);
+    assert.equal(res.maskId, matrix.maskId);
     assert.equal(res.correctedErrors, 0);
   }
 
-  // Heavy Yellow-only corruption on V6-H
-  const text = "Unified 3-channel Reed-Solomon tolerates heavy Yellow degradation!";
+  // 100% Yellow-only corruption on V6-H in binary Stage-1 decode
+  const text = "Unified QC-LDPC absorbs 100% Yellow channel degradation!";
   const mat = await encodeMatrix(text, { ecLevel: ECLevel.H, version: 6, compress: "off" });
   const corrupted = new Uint8Array(mat.cmy);
   const idx = dataModuleIndices(6);
-  for (let i = 0; i < 80; i++) {
-    corrupted[idx[i * 5] * 3 + 2] ^= 1;
+  for (let i = 0; i < idx.length; i++) {
+    corrupted[idx[i] * 3 + 2] ^= 1;
   }
+  const spec6H = getLdpcSpec(6, ECLevel.H);
+  const numTxPx6H = (spec6H.totalBits / 3) | 0;
   const res = await decodeMatrix(corrupted, mat.size);
   assert.equal(res.text, text);
-  assert.ok(res.correctedErrors > 0);
+  assert.equal(res.correctedErrors, numTxPx6H);
+
+  // Soft RGB BICM-ID test under Yellow crush + 3x3 crosstalk + BR nonlinear vignette
+  const mat6 = await encodeMatrix("TS optical BICM-ID stress test!", {
+    ecLevel: ECLevel.M,
+    version: 6,
+    compress: "off",
+  });
+  const n6 = mat6.size;
+  const deg = new Float64Array(n6 * n6 * 3);
+  for (let r = 0; r < n6; r++) {
+    const rn = r / (n6 - 1);
+    for (let c = 0; c < n6; c++) {
+      const cn = c / (n6 - 1);
+      const cell = (r * n6 + c) * 3;
+      const ir = (1 - mat6.cmy[cell]) * 255.0;
+      const ig = (1 - mat6.cmy[cell + 1]) * 255.0;
+      const ib = (1 - mat6.cmy[cell + 2]) * 255.0;
+      const vig = 1.0 - 0.65 * rn * cn;
+      deg[cell] = Math.max(0, Math.min(255, vig * (0.82 * ir + 0.14 * ig + 0.04 * ib) + 12));
+      deg[cell + 1] = Math.max(0, Math.min(255, vig * (0.06 * ir + 0.80 * ig + 0.14 * ib) + 8));
+      deg[cell + 2] = Math.max(0, Math.min(255, vig * (0.10 * ir + 0.22 * ig + 0.36 * ib) + 15));
+    }
+  }
+  const opticalRes = await decodeRgbGrid(deg, n6);
+  assert.equal(opticalRes.text, "TS optical BICM-ID stress test!");
+
+  // Beyond capacity fails cleanly with LDPCDecodeError
+  const mat1 = await encodeMatrix("overflow", { ecLevel: ECLevel.L, version: 1 });
+  const bad1 = new Uint8Array(mat1.cmy);
+  const idx1 = dataModuleIndices(1);
+  for (let i = 0; i < 100; i++) {
+    bad1[idx1[i] * 3] ^= 1;
+    bad1[idx1[i] * 3 + 1] ^= 1;
+    bad1[idx1[i] * 3 + 2] ^= 1;
+  }
+  await assert.rejects(() => decodeMatrix(bad1, mat1.size), LDPCDecodeError);
 });
 
 test("Mode.META extension roundtrip, normalization, backward compat, and forward TLV skip", async () => {

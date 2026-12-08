@@ -1,4 +1,4 @@
-"""Grid geometry, function patterns, zigzag bit placement, and per-channel masking."""
+"""Grid geometry, hybrid color pilots, S-random 3D interleaving, and 128-mask optimization."""
 
 from __future__ import annotations
 
@@ -10,13 +10,16 @@ from colorqr.format_info import (
     _FORMAT_MASK,
     AUDIO_FORMAT_MASK,
     encode_format_bits,
+    encode_unified_format_45,
     encode_version_bits,
     format_info_coords,
     version_info_coords,
 )
+from colorqr.ldpc import SplitMix32
 from colorqr.spec import (
     AUDIO_HEADER_MODULE_COUNT,
     AUDIO_PILOT_FLOAT_RGB,
+    CANONICAL_CMY,
     alignment_centers,
     audio_pilot_coords,
     grid_size,
@@ -58,18 +61,86 @@ def _draw_finder(
 
 
 def _draw_alignment(
-    cmy: NDArray[np.uint8], func_mask: NDArray[np.bool_], cr: int, cc: int
+    cmy: NDArray[np.uint8],
+    func_mask: NDArray[np.bool_],
+    cr: int,
+    cc: int,
+    *,
+    hybrid_color: bool = True,
 ) -> None:
-    """Draw 5x5 monochrome alignment pattern centered at (cr, cc)."""
+    """Draw 5x5 alignment pattern centered at (cr, cc).
+
+    When hybrid_color=True, keeps the central cross (dr==0 or dc==0) and outer
+    edge pairs purely B/W while embedding all 8 canonical colors at the four inner
+    diagonals (G=255: W,Y,C,G) and four outer corners (G=0: K,R,B,M).
+    """
+    _inner_diag_colors = {
+        (-1, -1): 0,  # White
+        (-1, 1): 3,   # Yellow
+        (1, -1): 1,   # Cyan
+        (1, 1): 5,    # Green
+    }
+    _outer_corner_colors = {
+        (-2, -2): 7,  # Black
+        (-2, 2): 6,   # Red
+        (2, -2): 4,   # Blue
+        (2, 2): 2,    # Magenta
+    }
     for dr in range(-2, 3):
         for dc in range(-2, 3):
             dist = max(abs(dr), abs(dc))
-            val = 1 if dist in (0, 2) else 0
-            cmy[cr + dr, cc + dc, :] = val
+            if hybrid_color and (dr, dc) in _inner_diag_colors:
+                cmy[cr + dr, cc + dc] = CANONICAL_CMY[_inner_diag_colors[(dr, dc)]]
+            elif hybrid_color and (dr, dc) in _outer_corner_colors:
+                cmy[cr + dr, cc + dc] = CANONICAL_CMY[_outer_corner_colors[(dr, dc)]]
+            else:
+                val = 1 if dist in (0, 2) else 0
+                cmy[cr + dr, cc + dc, :] = val
             func_mask[cr + dr, cc + dc] = True
 
 
-def build_base_grid(version: int) -> tuple[NDArray[np.uint8], NDArray[np.bool_]]:
+def _assign_hybrid_timing(
+    cmy: NDArray[np.uint8], func_mask: NDArray[np.bool_], n: int
+) -> None:
+    """Populate Timing Patterns (row 6, col 6) keeping G strictly alternating 0/255."""
+    dark_slots: list[tuple[int, int]] = []
+    light_slots: list[tuple[int, int]] = []
+    for i in range(8, n - 8):
+        if (i % 2) == 0:
+            dark_slots.append((6, i))
+            dark_slots.append((i, 6))
+        else:
+            light_slots.append((6, i))
+            light_slots.append((i, 6))
+
+    # Even i (M == 1, G == 0): anchor endpoints in pure Black, cycle Red/Blue/Magenta/Black inside
+    dark_cycle = (6, 4, 2, 7)
+    nd = len(dark_slots)
+    for idx, (r, c) in enumerate(dark_slots):
+        if idx < 2 or idx == nd - 1 or (nd >= 8 and idx == nd - 2):
+            c_idx = 7
+        else:
+            c_idx = dark_cycle[(idx - 2) % 4]
+        cmy[r, c] = CANONICAL_CMY[c_idx]
+        func_mask[r, c] = True
+
+    # Odd i (M == 0, G == 255): ensure White anchors + Yellow/Cyan/Green across all V1..40
+    nl = len(light_slots)
+    light_cycle = (3, 1, 5, 0)
+    for idx, (r, c) in enumerate(light_slots):
+        if nl == 4:
+            c_idx = (0, 3, 1, 5)[idx]
+        elif idx < 2 or idx == nl - 1:
+            c_idx = 0
+        else:
+            c_idx = light_cycle[(idx - 2) % 4]
+        cmy[r, c] = CANONICAL_CMY[c_idx]
+        func_mask[r, c] = True
+
+
+def build_base_grid(
+    version: int, *, hybrid_color_pilots: bool = True
+) -> tuple[NDArray[np.uint8], NDArray[np.bool_]]:
     """Build function-pattern CMY grid and boolean mask of reserved function modules."""
     n = grid_size(version)
     cmy = np.zeros((n, n, 3), dtype=np.uint8)
@@ -82,15 +153,18 @@ def build_base_grid(version: int) -> tuple[NDArray[np.uint8], NDArray[np.bool_]]
 
     # Alignment patterns
     for cr, cc in alignment_centers(version):
-        _draw_alignment(cmy, func_mask, cr, cc)
+        _draw_alignment(cmy, func_mask, cr, cc, hybrid_color=hybrid_color_pilots)
 
-    # Timing patterns (row 6 and col 6, alternating B/W)
-    for i in range(8, n - 8):
-        bit = 1 if (i % 2 == 0) else 0
-        cmy[6, i, :] = bit
-        cmy[i, 6, :] = bit
-        func_mask[6, i] = True
-        func_mask[i, 6] = True
+    # Timing patterns (row 6 and col 6)
+    if hybrid_color_pilots:
+        _assign_hybrid_timing(cmy, func_mask, n)
+    else:
+        for i in range(8, n - 8):
+            bit = 1 if (i % 2 == 0) else 0
+            cmy[6, i, :] = bit
+            cmy[i, 6, :] = bit
+            func_mask[6, i] = True
+            func_mask[i, 6] = True
 
     # Dark module at (4*version + 9, 8)
     cmy[4 * version + 9, 8, :] = 1
@@ -154,7 +228,7 @@ def build_audio_base_grid(
     version: int,
 ) -> tuple[NDArray[np.uint8], NDArray[np.float64], NDArray[np.bool_]]:
     """Build (cmy, rgb_float, func_mask) base grid with 48 multi-level pilot patches."""
-    cmy, func_mask = build_base_grid(version)
+    cmy, func_mask = build_base_grid(version, hybrid_color_pilots=False)
     rgb_float = (1.0 - cmy).astype(np.float64)
     tl, tr, bl = audio_pilot_coords(version)
     for corner_pts in (tl, tr, bl):
@@ -426,8 +500,277 @@ def evaluate_color_optical_penalty(
     return score + 4 * h3 + 4 * wy + 2 * bk
 
 
+@lru_cache(maxsize=40)
+def color_pilot_samples(
+    version: int,
+) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.uint8]]:
+    """Return (rows, cols, color_idx) of known canonical reference modules (excl. format info)."""
+    cmy, func_mask = build_base_grid(version, hybrid_color_pilots=True)
+    n = cmy.shape[0]
+    ref_mask = np.zeros((n, n), dtype=np.bool_)
+
+    # Finder inner 5x5 rings and 3x3 cores (shielded from unknown neighbor data bleed)
+    for top, left in ((0, 0), (0, n - 7), (n - 7, 0)):
+        ref_mask[top + 1 : top + 6, left + 1 : left + 6] = True
+
+    # Hybrid Timing patterns
+    for i in range(8, n - 8):
+        ref_mask[6, i] = True
+        ref_mask[i, 6] = True
+
+    # All 5x5 Alignment patterns (including BR & interior 8-color swatches)
+    for cr, cc in alignment_centers(version):
+        ref_mask[cr - 2 : cr + 3, cc - 2 : cc + 3] = True
+
+    # Dark module & Version Info (V >= 7)
+    ref_mask[4 * version + 9, 8] = True
+    if version >= 7:
+        v1, v2 = version_info_coords(n)
+        for r_v, c_v in v1 + v2:
+            ref_mask[r_v, c_v] = True
+
+    ref_mask &= func_mask
+    rows, cols = np.nonzero(ref_mask)
+    cmy_vals = cmy[rows, cols]
+    c_idx = (cmy_vals[:, 0] << 2) | (cmy_vals[:, 1] << 1) | cmy_vals[:, 2]
+    # Note: CANONICAL_CMY ordering is [0:W(000), 1:C(100), 2:M(010), 3:Y(001), 4:B(110), 5:G(101), 6:R(011), 7:K(111)]
+    _cmy_bits_to_idx = np.array([0, 3, 2, 6, 1, 5, 4, 7], dtype=np.uint8)
+    return rows, cols, _cmy_bits_to_idx[c_idx]
+
+
+@lru_cache(maxsize=40)
+def s_random_interleave_3d(
+    version: int, num_tx_px: int
+) -> tuple[NDArray[np.intp], NDArray[np.uint8]]:
+    """Deterministic S-random 3D permutation mapping tx_bit -> (px_idx * 3 + ch)."""
+    data_rows, data_cols = data_module_coords(version)
+    if num_tx_px > data_rows.size:
+        raise ValueError(f"num_tx_px={num_tx_px} exceeds {data_rows.size} modules")
+    n = grid_size(version)
+    rows_l = data_rows[:num_tx_px].tolist()
+    cols_l = data_cols[:num_tx_px].tolist()
+
+    win = min(6, max(1, num_tx_px // 4))
+    min_manh = max(2, min(8, n // 4))
+    tries = 4 if num_tx_px > 4000 else 10
+
+    ch_perms: list[list[int]] = []
+    for ch in range(3):
+        rng = SplitMix32((0x494E5433 ^ (version << 8) ^ ch) & 0xFFFFFFFF)
+        perm = list(range(num_tx_px))
+        for i in range(num_tx_px):
+            rem = num_tx_px - i
+            j = i + rng.randbelow(rem)
+            if rem > 20:
+                start_k = max(0, i - win)
+                for _ in range(tries):
+                    cand = perm[j]
+                    rc = rows_l[cand]
+                    cc = cols_l[cand]
+                    ok = True
+                    for k in range(start_k, i):
+                        pk = perm[k]
+                        if abs(rc - rows_l[pk]) + abs(cc - cols_l[pk]) < min_manh:
+                            ok = False
+                            break
+                    if ok:
+                        break
+                    j = i + rng.randbelow(rem)
+            perm[i], perm[j] = perm[j], perm[i]
+        ch_perms.append(perm)
+
+    n_tx = num_tx_px * 3
+    tx_to_slot = np.empty(n_tx, dtype=np.intp)
+    tx_channels = np.empty(n_tx, dtype=np.uint8)
+    for ch in range(3):
+        p_arr = np.array(ch_perms[ch], dtype=np.intp)
+        tx_to_slot[ch::3] = p_arr * 3 + ch
+        tx_channels[ch::3] = ch
+    return tx_to_slot, tx_channels
+
+
+def place_unified_format_info(
+    cmy: NDArray[np.uint8], ec_level, mask_id: int
+) -> None:
+    """Write unified 45-bit Format Info identically into both regions (90 bits total)."""
+    n = cmy.shape[0]
+    c45 = encode_unified_format_45(ec_level, mask_id)
+    copy1, copy2 = format_info_coords(n)
+    for idx in range(15):
+        r1, c1 = copy1[idx]
+        r2, c2 = copy2[idx]
+        for ch in range(3):
+            bit_pos = idx * 3 + ch
+            val = (c45 >> (44 - bit_pos)) & 1
+            cmy[r1, c1, ch] = val
+            cmy[r2, c2, ch] = val
+
+
+def read_unified_format_binary(cmy: NDArray[np.uint8]) -> tuple[int, int]:
+    """Read two packed 45-bit Format Info integers (copy1_45, copy2_45) from CMY grid."""
+    n = cmy.shape[0]
+    copy1, copy2 = format_info_coords(n)
+    v1 = 0
+    v2 = 0
+    for r1, c1 in copy1:
+        for ch in range(3):
+            v1 = (v1 << 1) | int(cmy[r1, c1, ch] & 1)
+    for r2, c2 in copy2:
+        for ch in range(3):
+            v2 = (v2 << 1) | int(cmy[r2, c2, ch] & 1)
+    return v1, v2
+
+
+def read_unified_format_llr(llr_cmy_grid: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Extract 90 bit LLRs for unified Format Info from an (N, N, 3) LLR grid."""
+    n = llr_cmy_grid.shape[0]
+    copy1, copy2 = format_info_coords(n)
+    llr90 = np.empty(90, dtype=np.float64)
+    pos = 0
+    for r1, c1 in copy1:
+        llr90[pos : pos + 3] = llr_cmy_grid[r1, c1]
+        pos += 3
+    for r2, c2 in copy2:
+        llr90[pos : pos + 3] = llr_cmy_grid[r2, c2]
+        pos += 3
+    return llr90
+
+
+@lru_cache(maxsize=40)
+def mask_patterns_128(version: int) -> NDArray[np.uint8]:
+    """Build 128 deterministic unified masks (N, N, 3) = 8 (2x2 whitener bases) x 16 low-freq combos."""
+    n = grid_size(version)
+    lf_pats = mask_patterns(version)  # (8, N, N)
+    # 16 curated 3-channel combinations using distinct spatial frequencies
+    _lf_triples: tuple[tuple[int, int, int], ...] = (
+        (0, 0, 0),
+        (2, 3, 4),
+        (3, 4, 2),
+        (4, 2, 5),
+        (5, 6, 7),
+        (6, 7, 3),
+        (7, 5, 6),
+        (2, 6, 3),
+        (3, 7, 4),
+        (4, 5, 7),
+        (5, 2, 6),
+        (6, 3, 2),
+        (7, 4, 5),
+        (1, 2, 3),
+        (2, 1, 4),
+        (3, 4, 1),
+    )
+
+    tile_h = (n + 1) // 2
+    tile_w = (n + 1) // 2
+    r_idx = np.arange(n, dtype=np.intp)[:, None] // 2
+    c_idx = np.arange(n, dtype=np.intp)[None, :] // 2
+
+    bases = np.empty((8, n, n, 3), dtype=np.uint8)
+    for seed_idx in range(8):
+        rng = SplitMix32((0x4D534B32 ^ (version << 8) ^ seed_idx) & 0xFFFFFFFF)
+        tile_bits = np.empty((tile_h, tile_w, 3), dtype=np.uint8)
+        for tr in range(tile_h):
+            for tc in range(tile_w):
+                v = rng.next_u32()
+                tile_bits[tr, tc, 0] = v & 1
+                tile_bits[tr, tc, 1] = (v >> 1) & 1
+                tile_bits[tr, tc, 2] = (v >> 2) & 1
+        bases[seed_idx] = tile_bits[r_idx, c_idx]
+
+    out = np.empty((128, n, n, 3), dtype=np.uint8)
+    for s_idx in range(8):
+        b = bases[s_idx]
+        for l_idx, (mc, mm, my) in enumerate(_lf_triples):
+            m = s_idx * 16 + l_idx
+            out[m, :, :, 0] = b[:, :, 0] ^ lf_pats[mc]
+            out[m, :, :, 1] = b[:, :, 1] ^ lf_pats[mm]
+            out[m, :, :, 2] = b[:, :, 2] ^ lf_pats[my]
+    return out
+
+
+def select_best_mask_and_apply(
+    base_cmy: NDArray[np.uint8],
+    func_mask: NDArray[np.bool_],
+    ec_level,
+    forced_mask_id: int | None = None,
+) -> tuple[NDArray[np.uint8], int]:
+    """Select optimal unified mask_id in 0..127 (8-color uniformity + crosstalk avoidance) and apply."""
+    n = base_cmy.shape[0]
+    version = (n - 21) // 4 + 1
+    pats128 = mask_patterns_128(version)
+    data_region = ~func_mask
+
+    if forced_mask_id is not None:
+        if not (0 <= forced_mask_id <= 127):
+            raise ValueError(f"mask_id must be in 0..127, got {forced_mask_id}")
+        out = base_cmy.copy()
+        out[data_region] ^= pats128[forced_mask_id][data_region]
+        place_unified_format_info(out, ec_level, forced_mask_id)
+        return out, forced_mask_id
+
+    data_idx = np.flatnonzero(data_region)
+    h_ok = data_region[:, 1:] & data_region[:, :-1]
+    v_ok = data_region[1:, :] & data_region[:-1, :]
+    hr, hc = np.nonzero(h_ok)
+    h1 = hr * n + hc
+    vr, vc = np.nonzero(v_ok)
+    v1 = vr * n + vc
+    p1 = np.concatenate([h1, v1])
+    p2 = np.concatenate([h1 + 1, v1 + n])
+
+    base_c = ((base_cmy[:, :, 0] << 2) | (base_cmy[:, :, 1] << 1) | base_cmy[:, :, 2]).ravel()
+    base_d = base_c[data_idx]
+    base_p1 = base_c[p1]
+    base_p2 = base_c[p2]
+
+    pats_c = (pats128[:, :, :, 0] << 2) | (pats128[:, :, :, 1] << 1) | pats128[:, :, :, 2]
+    ideal_count = data_idx.size * 0.125
+
+    best_score = 10**18
+    best_mask_id = 0
+    cand_m_planes: list[NDArray[np.uint8]] = []
+
+    scores = np.empty(128, dtype=np.int64)
+    for m in range(128):
+        pf = pats_c[m].ravel()
+        cols = base_d ^ pf[data_idx]
+        hist = np.bincount(cols, minlength=8)
+        hist_pen = int(np.sum((hist - ideal_count) ** 2)) // 8
+
+        c1 = base_p1 ^ pf[p1]
+        c2 = base_p2 ^ pf[p2]
+        xd = c1 ^ c2
+        h3 = int(np.count_nonzero(xd == 7))
+        h2 = int(np.count_nonzero((xd == 3) | (xd == 5) | (xd == 6)))
+        wy = int(np.count_nonzero((xd == 1) & (((c1 & c2) & 6) == 0)))
+        bk = int(np.count_nonzero((xd == 1) & (((c1 & c2) & 6) == 6)))
+        m_flips = int(np.count_nonzero((xd >> 1) & 1))
+
+        scores[m] = 8 * h3 + 3 * h2 + 6 * wy + 3 * bk + m_flips + 2 * hist_pen
+
+    # Refine top-16 candidates with M-channel false-finder and long-run penalties
+    top_k = np.argsort(scores, kind="stable")[:16]
+    m_base = base_cmy[:, :, 1]
+    for m_np in top_k:
+        m = int(m_np)
+        m_plane = m_base.copy()
+        m_plane[data_region] ^= pats128[m, :, :, 1][data_region]
+        luma_ff = _count_false_finders_1d(m_plane) + _count_false_finders_1d(m_plane.T)
+        long_r = _long_runs_1d(m_plane, data_region) + _long_runs_1d(m_plane.T, data_region.T)
+        total = int(scores[m]) + 40 * luma_ff + 8 * long_r
+        if total < best_score:
+            best_score = total
+            best_mask_id = m
+
+    out = base_cmy.copy()
+    out[data_region] ^= pats128[best_mask_id][data_region]
+    place_unified_format_info(out, ec_level, best_mask_id)
+    return out, best_mask_id
+
+
 def pack_codewords_to_cmy_bits(codewords: bytes, num_data_modules: int) -> NDArray[np.uint8]:
-    """Unpack interleaved codewords MSB-first into (num_data_modules, 3) CMY bits."""
+    """Unpack interleaved codewords MSB-first into (num_data_modules, 3) CMY bits (Audio header helper)."""
     cw_arr = np.frombuffer(codewords, dtype=np.uint8)
     bits = np.unpackbits(cw_arr, bitorder="big")
     needed = num_data_modules * 3

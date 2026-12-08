@@ -4,7 +4,10 @@ import {
   prepareContinuousAudioSamples,
   reconstructPcm16FromCalibratedStrips,
 } from "./audioCodec.ts";
-import { type CalibrationMode, classifyRgbGrid } from "./calibration.ts";
+import {
+  type CalibratedGridLLR,
+  calibrateRgbToLlr,
+} from "./calibration.ts";
 import {
   decodeDataCodewords,
   selectVersionAndEncodeData,
@@ -18,9 +21,13 @@ import {
 } from "./floatCalibration.ts";
 import {
   AUDIO_FORMAT_MASK,
-  decodeFormatInfoAuto,
   decodeFormatInfoChannels,
+  decodeUnifiedFormatBinary,
+  decodeUnifiedFormatLlr,
   decodeVersionInfo,
+  encodeUnifiedFormat45,
+  formatInfoCoords,
+  tryDecodeAudioFormatSamples,
 } from "./formatInfo.ts";
 import {
   applyAudioFormatInfo,
@@ -28,19 +35,27 @@ import {
   buildAudioBaseGrid,
   buildBaseGrid,
   dataModuleIndices,
-  maskPatterns,
+  maskPatterns128,
   packCodewordsToCmyBits,
   readFormatInfoSamples,
+  readUnifiedFormatBinary,
+  readUnifiedFormatLlr,
   readVersionInfoSamples,
-  selectBestMasksAndApply,
+  sRandomInterleave3d,
+  selectBestMaskAndApply,
   unpackCmyBitsToCodewords,
 } from "./layout.ts";
-import { rsDeinterleaveAndDecode, rsEncodeAndInterleave } from "./rs.ts";
+import {
+  getLdpcSpec,
+  ldpcDecodeBicmId,
+  ldpcDecodeBinary,
+  ldpcEncodeCodewords,
+} from "./ldpc.ts";
 import {
   AUDIO_DEFAULT_SUB_PX,
   AUDIO_STRIP_SCALE,
+  CANONICAL_CMY,
   MIN_AUDIO_VERSION,
-  getRSSpec,
   versionFromSize,
 } from "./spec.ts";
 import {
@@ -52,16 +67,33 @@ import {
   type DecodeResult,
   ECLevel,
   FormatError,
+  LDPCDecodeError,
   ReedSolomonError,
   type SubRowSampler,
   parseECLevel,
 } from "./types.ts";
 
+const CMY_BITS_TO_CANON_IDX = new Uint8Array([0, 3, 2, 6, 1, 5, 4, 7]);
+const PERM_MASK_XOR = (() => {
+  const tbl = new Uint8Array(8 * 8);
+  for (let mc = 0; mc < 8; mc++) {
+    const m0 = (mc >> 2) & 1;
+    const m1 = (mc >> 1) & 1;
+    const m2 = mc & 1;
+    for (let ku = 0; ku < 8; ku++) {
+      const col = CANONICAL_CMY[ku];
+      const v = ((col[0] ^ m0) << 2) | ((col[1] ^ m1) << 1) | (col[2] ^ m2);
+      tbl[mc * 8 + ku] = CMY_BITS_TO_CANON_IDX[v];
+    }
+  }
+  return tbl;
+})();
+
 export interface EncodeOptions {
   readonly ecLevel?: ECLevel | string;
   readonly version?: number | null;
   readonly compress?: CompressMode;
-  readonly masks?: readonly [number, number, number] | null;
+  readonly maskId?: number | null;
   readonly extension?: string | null;
 }
 
@@ -72,33 +104,51 @@ export async function encodeMatrix(
   const ecLevel = parseECLevel(options.ecLevel ?? ECLevel.M);
   const version = options.version ?? null;
   const compress = options.compress ?? "auto";
-  const masks = options.masks ?? null;
+  const maskId = options.maskId ?? null;
   const extension = options.extension ?? null;
 
-  if (masks !== null && (masks.length !== 3 || masks.some((m) => m < 0 || m > 7))) {
-    throw new Error(`masks must be a 3-tuple of ints in 0..7, got ${String(masks)}`);
+  if (maskId !== null && (maskId < 0 || maskId > 127 || !Number.isInteger(maskId))) {
+    throw new Error(`maskId must be an integer in 0..127, got ${String(maskId)}`);
   }
 
   const encoded = await selectVersionAndEncodeData(data, ecLevel, version, compress, extension);
-  const spec = getRSSpec(encoded.version, ecLevel);
-  const codewords = rsEncodeAndInterleave(encoded.codewords, spec);
+  const codewords = ldpcEncodeCodewords(encoded.codewords, encoded.version, ecLevel);
+  const nTx = codewords.length * 8;
+  const numTxPx = (nTx / 3) | 0;
 
-  const { cmy: baseCmy, funcMask, size } = buildBaseGrid(encoded.version);
+  const { cmy: baseCmy, funcMask, size } = buildBaseGrid(encoded.version, true);
   const indices = dataModuleIndices(encoded.version);
-  const cmyBits = packCodewordsToCmyBits(codewords, indices.length);
-  for (let i = 0; i < indices.length; i++) {
-    const dst = indices[i] * 3;
-    const src = i * 3;
-    baseCmy[dst] = cmyBits[src];
-    baseCmy[dst + 1] = cmyBits[src + 1];
-    baseCmy[dst + 2] = cmyBits[src + 2];
+  const { txToSlot } = sRandomInterleave3d(encoded.version, numTxPx);
+
+  const txFlat = new Uint8Array(numTxPx * 3);
+  let bitPos = 0;
+  for (let i = 0; i < codewords.length; i++) {
+    const b = codewords[i];
+    for (let k = 7; k >= 0; k--) {
+      txFlat[txToSlot[bitPos++]] = (b >> k) & 1;
+    }
   }
 
-  const masked = selectBestMasksAndApply(baseCmy, funcMask, size, ecLevel, masks);
+  for (let px = 0; px < numTxPx; px++) {
+    const dst = indices[px] * 3;
+    const src = px * 3;
+    baseCmy[dst] = txFlat[src];
+    baseCmy[dst + 1] = txFlat[src + 1];
+    baseCmy[dst + 2] = txFlat[src + 2];
+  }
+  for (let j = 0; j < indices.length - numTxPx; j++) {
+    const dst = indices[numTxPx + j] * 3;
+    const col = CANONICAL_CMY[j & 7];
+    baseCmy[dst] = col[0];
+    baseCmy[dst + 1] = col[1];
+    baseCmy[dst + 2] = col[2];
+  }
+
+  const masked = selectBestMaskAndApply(baseCmy, funcMask, size, ecLevel, maskId);
   return {
     version: encoded.version,
     ecLevel,
-    masks: masked.masks,
+    maskId: masked.maskId,
     size,
     cmy: masked.cmy,
   };
@@ -203,7 +253,7 @@ export function encodeAudioMatrix(
   return {
     version: prep.version,
     ecLevel,
-    masks: [0, 0, 0],
+    maskId: 0,
     size: n,
     cmy,
     isAudio: true,
@@ -227,7 +277,7 @@ export function decodeAudioFromMatrix(matrix: ColorQRMatrix): DecodeResult {
   if (matrix.version >= 7) {
     decodeVersionInfo(readVersionInfoSamples(matrix.cmy, n), matrix.version);
   }
-  const { ecLevel, masks, totalBitErrors } = decodeFormatInfoChannels(
+  const { ecLevel, totalBitErrors } = decodeFormatInfoChannels(
     readFormatInfoSamples(matrix.cmy, n),
     AUDIO_FORMAT_MASK,
   );
@@ -289,7 +339,7 @@ export function decodeAudioFromMatrix(matrix: ColorQRMatrix): DecodeResult {
     text: null,
     version: matrix.version,
     ecLevel,
-    masks,
+    maskId: 0,
     modes: [],
     compressed: false,
     correctedErrors: hdr.correctedErrors,
@@ -315,25 +365,38 @@ export async function decodeMatrix(cmyGrid: Uint8Array, size: number): Promise<D
     decodeVersionInfo(vSamples, version);
   }
 
-  const fmtSamples = readFormatInfoSamples(cmyGrid, size);
-  const { ecLevel, masks, totalBitErrors } = decodeFormatInfoChannels(fmtSamples);
+  const { copy1, copy2 } = readUnifiedFormatBinary(cmyGrid, size);
+  const { ecLevel, maskId, totalBitErrors } = decodeUnifiedFormatBinary(copy1, copy2);
 
-  const spec = getRSSpec(version, ecLevel);
+  const spec = getLdpcSpec(version, ecLevel);
+  const numTxPx = (spec.totalBits / 3) | 0;
   const indices = dataModuleIndices(version);
-  const patterns = maskPatterns(version);
+  const pats128 = maskPatterns128(version);
+  const { txToSlot, txChannels } = sRandomInterleave3d(version, numTxPx);
 
-  const unmaskedBits = new Uint8Array(indices.length * 3);
-  for (let i = 0; i < indices.length; i++) {
-    const gridCell = indices[i];
-    const srcBase = gridCell * 3;
-    const dstBase = i * 3;
-    unmaskedBits[dstBase] = cmyGrid[srcBase] ^ patterns[masks[0]][gridCell];
-    unmaskedBits[dstBase + 1] = cmyGrid[srcBase + 1] ^ patterns[masks[1]][gridCell];
-    unmaskedBits[dstBase + 2] = cmyGrid[srcBase + 2] ^ patterns[masks[2]][gridCell];
+  const mOff = maskId * size * size;
+  const unmaskedFlat = new Uint8Array(numTxPx * 3);
+  for (let px = 0; px < numTxPx; px++) {
+    const cell = indices[px];
+    const mc = pats128[mOff + cell];
+    const src = cell * 3;
+    const dst = px * 3;
+    unmaskedFlat[dst] = cmyGrid[src] ^ ((mc >> 2) & 1);
+    unmaskedFlat[dst + 1] = cmyGrid[src + 1] ^ ((mc >> 1) & 1);
+    unmaskedFlat[dst + 2] = cmyGrid[src + 2] ^ (mc & 1);
   }
 
-  const codewords = unpackCmyBitsToCodewords(unmaskedBits, spec.totalCodewords);
-  const { data: dataCw, correctedErrors } = rsDeinterleaveAndDecode(codewords, spec);
+  const rxTxBits = new Uint8Array(spec.totalBits);
+  for (let i = 0; i < spec.totalBits; i++) {
+    rxTxBits[i] = unmaskedFlat[txToSlot[i]];
+  }
+
+  const { data: dataCw, correctedErrors } = ldpcDecodeBinary(
+    rxTxBits,
+    txChannels,
+    version,
+    ecLevel,
+  );
   const { data, modes, compressed, extension } = await decodeDataCodewords(dataCw, version);
 
   return {
@@ -341,7 +404,7 @@ export async function decodeMatrix(cmyGrid: Uint8Array, size: number): Promise<D
     text: tryDecodeUtf8(data),
     version,
     ecLevel,
-    masks,
+    maskId,
     modes,
     compressed,
     correctedErrors,
@@ -349,15 +412,6 @@ export async function decodeMatrix(cmyGrid: Uint8Array, size: number): Promise<D
     extension,
   };
 }
-
-const CALIBRATION_STRATEGY_ORDER: readonly CalibrationMode[] = [
-  "kmeans-lab",
-  "wb-channel",
-  "kmeans-rgb",
-  "kmeans-lab-chroma",
-  "norm-lab",
-  "kmeans-lab-global",
-];
 
 export function decodeAudioRgbGrid(
   rgbGrid: Float64Array,
@@ -385,7 +439,7 @@ export function decodeAudioRgbGrid(
     decodeVersionInfo(vSamples, version);
   }
   const fmtSamples = readFormatInfoSamples(binCmy, size);
-  const { ecLevel, masks, totalBitErrors } = decodeFormatInfoChannels(
+  const { ecLevel, totalBitErrors } = decodeFormatInfoChannels(
     fmtSamples,
     AUDIO_FORMAT_MASK,
   );
@@ -508,7 +562,7 @@ export function decodeAudioRgbGrid(
     text: null,
     version,
     ecLevel,
-    masks,
+    maskId: 0,
     modes: [],
     compressed: false,
     correctedErrors: hdr.correctedErrors,
@@ -518,18 +572,174 @@ export function decodeAudioRgbGrid(
   };
 }
 
+function buildFormatRefCoords(
+  n: number,
+  ecLevel: ECLevel,
+  maskId: number,
+): { readonly rows: Int32Array; readonly cols: Int32Array; readonly colorIdx: Uint8Array } {
+  const c45 = encodeUnifiedFormat45(ecLevel, maskId);
+  const [copy1, copy2] = formatInfoCoords(n);
+  const rows = new Int32Array(30);
+  const cols = new Int32Array(30);
+  const colorIdx = new Uint8Array(30);
+  let p = 0;
+  for (let idx = 0; idx < 15; idx++) {
+    const cBit = Number((c45 >> BigInt(44 - idx * 3)) & 1n);
+    const mBit = Number((c45 >> BigInt(44 - (idx * 3 + 1))) & 1n);
+    const yBit = Number((c45 >> BigInt(44 - (idx * 3 + 2))) & 1n);
+    const col = CMY_BITS_TO_CANON_IDX[(cBit << 2) | (mBit << 1) | yBit];
+    for (const [rf, cf] of [copy1[idx], copy2[idx]] as const) {
+      rows[p] = rf;
+      cols[p] = cf;
+      colorIdx[p] = col;
+      p++;
+    }
+  }
+  return { rows, cols, colorIdx };
+}
+
+async function decodeCalibratedLlrPass(
+  cal: CalibratedGridLLR,
+  version: number,
+  n: number,
+  deep: boolean,
+): Promise<DecodeResult> {
+  const { ecLevel, maskId, totalBitErrors } = decodeUnifiedFormatLlr(
+    readUnifiedFormatLlr(cal.llrCmy, n),
+  );
+  const spec = getLdpcSpec(version, ecLevel);
+  const numTxPx = (spec.totalBits / 3) | 0;
+  const indices = dataModuleIndices(version);
+  const pats128 = maskPatterns128(version);
+  const { txToSlot } = sRandomInterleave3d(version, numTxPx);
+
+  const mOff = maskId * n * n;
+  const logp8Unmasked = new Float64Array(numTxPx * 8);
+  const hardUnmaskedFlat = new Uint8Array(numTxPx * 3);
+
+  for (let px = 0; px < numTxPx; px++) {
+    const cell = indices[px];
+    const mc = pats128[mOff + cell];
+    const visLBase = cell * 8;
+    const dstLBase = px * 8;
+    const pBase = mc * 8;
+    for (let ku = 0; ku < 8; ku++) {
+      logp8Unmasked[dstLBase + ku] = cal.logp8[visLBase + PERM_MASK_XOR[pBase + ku]];
+    }
+    const cBase = cell * 3;
+    const hBase = px * 3;
+    hardUnmaskedFlat[hBase] = cal.cmyHard[cBase] ^ ((mc >> 2) & 1);
+    hardUnmaskedFlat[hBase + 1] = cal.cmyHard[cBase + 1] ^ ((mc >> 1) & 1);
+    hardUnmaskedFlat[hBase + 2] = cal.cmyHard[cBase + 2] ^ (mc & 1);
+  }
+
+  const hardInitTx = new Uint8Array(spec.totalBits);
+  for (let i = 0; i < spec.totalBits; i++) {
+    hardInitTx[i] = hardUnmaskedFlat[txToSlot[i]];
+  }
+
+  const { data: dataCw, correctedErrors } = ldpcDecodeBicmId(
+    logp8Unmasked,
+    numTxPx,
+    txToSlot,
+    version,
+    ecLevel,
+    hardInitTx,
+    deep,
+  );
+  const { data, modes, compressed, extension } = await decodeDataCodewords(dataCw, version);
+  return {
+    data,
+    text: tryDecodeUtf8(data),
+    version,
+    ecLevel,
+    maskId,
+    modes,
+    compressed,
+    correctedErrors,
+    formatBitErrors: totalBitErrors,
+    extension,
+  };
+}
+
+async function decodeRgbGridStandard(
+  rgbGrid: Float64Array,
+  size: number,
+): Promise<DecodeResult> {
+  let version: number;
+  try {
+    version = versionFromSize(size);
+  } catch (err) {
+    throw new DecodeError((err as Error).message);
+  }
+
+  type KnownFmt = { readonly ecLevel: ECLevel; readonly maskId: number };
+  let knownFmt: KnownFmt | null = null;
+  let lastError: unknown = null;
+
+  try {
+    const cal1 = calibrateRgbToLlr(rgbGrid, size, {
+      spatialInterpolation: true,
+      deblurPsf: false,
+    });
+    const f = decodeUnifiedFormatLlr(readUnifiedFormatLlr(cal1.llrCmy, size));
+    knownFmt = { ecLevel: f.ecLevel, maskId: f.maskId };
+    return await decodeCalibratedLlrPass(cal1, version, size, false);
+  } catch (err) {
+    lastError = err;
+  }
+
+  let fmtOk = knownFmt !== null;
+  for (const spFlag of [true, false]) {
+    if (!spFlag && !fmtOk) break;
+    try {
+      const kf = knownFmt as KnownFmt | null;
+      let extraRef = kf !== null ? buildFormatRefCoords(size, kf.ecLevel, kf.maskId) : null;
+      let cal2 = calibrateRgbToLlr(rgbGrid, size, {
+        spatialInterpolation: spFlag,
+        deblurPsf: true,
+        extraRefCoords: extraRef,
+      });
+      if (knownFmt === null) {
+        const f2 = decodeUnifiedFormatLlr(readUnifiedFormatLlr(cal2.llrCmy, size));
+        fmtOk = true;
+        extraRef = buildFormatRefCoords(size, f2.ecLevel, f2.maskId);
+        cal2 = calibrateRgbToLlr(rgbGrid, size, {
+          spatialInterpolation: spFlag,
+          deblurPsf: true,
+          extraRefCoords: extraRef,
+        });
+      }
+      return await decodeCalibratedLlrPass(cal2, version, size, true);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError ?? new DecodeError("Failed to decode standard ColorQR");
+}
+
 export async function decodeRgbGrid(
   rgbGrid: Float64Array,
   size: number,
   subRowSampler?: SubRowSampler,
 ): Promise<DecodeResult> {
-  let detectedAudio = false;
+  let version = 0;
   try {
-    const binCmy = binarizeGridWithCorners(rgbGrid, size);
-    const fmt = decodeFormatInfoAuto(readFormatInfoSamples(binCmy, size));
-    detectedAudio = fmt.isAudio;
-  } catch {
-    detectedAudio = false;
+    version = versionFromSize(size);
+  } catch (err) {
+    throw new DecodeError((err as Error).message);
+  }
+
+  let detectedAudio = false;
+  if (version >= MIN_AUDIO_VERSION) {
+    try {
+      const binCmy = binarizeGridWithCorners(rgbGrid, size);
+      detectedAudio =
+        tryDecodeAudioFormatSamples(readFormatInfoSamples(binCmy, size)) !== null;
+    } catch {
+      detectedAudio = false;
+    }
   }
 
   if (detectedAudio) {
@@ -537,28 +747,29 @@ export async function decodeRgbGrid(
   }
 
   let lastError: unknown = null;
-  for (const strategy of CALIBRATION_STRATEGY_ORDER) {
-    try {
-      const cmyGrid = classifyRgbGrid(rgbGrid, size, strategy);
-      return await decodeMatrix(cmyGrid, size);
-    } catch (err) {
-      if (
-        err instanceof FormatError ||
-        err instanceof ReedSolomonError ||
-        err instanceof DecodeError
-      ) {
-        lastError = err;
-        continue;
-      }
+  try {
+    return await decodeRgbGridStandard(rgbGrid, size);
+  } catch (err) {
+    if (
+      err instanceof FormatError ||
+      err instanceof LDPCDecodeError ||
+      err instanceof ReedSolomonError ||
+      err instanceof DecodeError
+    ) {
+      lastError = err;
+    } else {
       throw err;
     }
   }
 
-  try {
-    return decodeAudioRgbGrid(rgbGrid, size, subRowSampler);
-  } catch {
-    throw lastError ?? new DecodeError("Failed to decode RGB grid");
+  if (version >= MIN_AUDIO_VERSION) {
+    try {
+      return decodeAudioRgbGrid(rgbGrid, size, subRowSampler);
+    } catch {
+      // Fall through to standard error
+    }
   }
+  throw lastError ?? new DecodeError("Failed to decode RGB grid");
 }
 
 export function matrixToRgba(
