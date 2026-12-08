@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+import numpy as np
+from numpy.typing import NDArray
+
 from colorqr.spec import RSSpec
 from colorqr.types import ReedSolomonError
 
@@ -263,8 +266,9 @@ def rs_encode_and_interleave(data: bytes, spec: RSSpec) -> bytes:
     return bytes(out)
 
 
-def rs_deinterleave_and_decode(codewords: bytes, spec: RSSpec) -> tuple[bytes, int]:
-    """Deinterleave 3x unified RS codewords, correct errors, and return (data, error_count)."""
+def _deinterleave_blocks(
+    codewords: bytes, spec: RSSpec
+) -> tuple[list[int], list[bytearray], list[bytearray]]:
     if len(codewords) != spec.total_codewords:
         raise ValueError(
             f"Expected {spec.total_codewords} total codewords, got {len(codewords)}"
@@ -285,6 +289,12 @@ def rs_deinterleave_and_decode(codewords: bytes, spec: RSSpec) -> tuple[bytes, i
         for b_idx in range(spec.total_blocks):
             ec_blocks[b_idx].append(codewords[pos])
             pos += 1
+    return block_lengths, data_blocks, ec_blocks
+
+
+def rs_deinterleave_and_decode(codewords: bytes, spec: RSSpec) -> tuple[bytes, int]:
+    """Deinterleave 3x unified RS codewords, correct errors, and return (data, error_count)."""
+    _, data_blocks, ec_blocks = _deinterleave_blocks(codewords, spec)
 
     decoded = bytearray()
     total_corrected = 0
@@ -294,3 +304,33 @@ def rs_deinterleave_and_decode(codewords: bytes, spec: RSSpec) -> tuple[bytes, i
         total_corrected += n_err
 
     return bytes(decoded), total_corrected
+
+
+def rs_deinterleave_and_decode_tolerant(
+    codewords: bytes, spec: RSSpec
+) -> tuple[bytes, NDArray[np.bool_], int, int]:
+    """Deinterleave RS blocks and tolerate partial uncorrectable blocks via valid_mask."""
+    block_lengths, data_blocks, ec_blocks = _deinterleave_blocks(codewords, spec)
+    decoded = bytearray(spec.total_data_codewords)
+    valid_mask = np.zeros(spec.total_data_codewords, dtype=np.bool_)
+
+    out_pos = 0
+    total_corrected = 0
+    failed_blocks = 0
+    for b_len, d_blk, e_blk in zip(block_lengths, data_blocks, ec_blocks):
+        try:
+            corrected_blk, n_err = rs_decode_block(
+                bytes(d_blk) + bytes(e_blk), spec.ec_per_block
+            )
+            decoded[out_pos : out_pos + b_len] = corrected_blk
+            valid_mask[out_pos : out_pos + b_len] = True
+            total_corrected += n_err
+        except ReedSolomonError:
+            decoded[out_pos : out_pos + b_len] = d_blk
+            failed_blocks += 1
+        out_pos += b_len
+
+    if failed_blocks == spec.total_blocks:
+        raise ReedSolomonError("All Reed-Solomon blocks uncorrectable")
+
+    return bytes(decoded), valid_mask, total_corrected, failed_blocks

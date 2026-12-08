@@ -7,13 +7,18 @@ import numpy as np
 from numpy.typing import NDArray
 
 from colorqr.format_info import (
+    _FORMAT_MASK,
+    AUDIO_FORMAT_MASK,
     encode_format_bits,
     encode_version_bits,
     format_info_coords,
     version_info_coords,
 )
 from colorqr.spec import (
+    AUDIO_CHANNEL_LEVELS,
+    AUDIO_PILOT_FLOAT_RGB,
     alignment_centers,
+    audio_pilot_coords,
     grid_size,
 )
 
@@ -114,10 +119,9 @@ def build_base_grid(version: int) -> tuple[NDArray[np.uint8], NDArray[np.bool_]]
     return cmy, func_mask
 
 
-@lru_cache(maxsize=40)
-def data_module_coords(version: int) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
-    """Return (rows, cols) arrays of data module coordinates in zigzag scan order."""
-    _, func_mask = build_base_grid(version)
+def _zigzag_coords_from_func_mask(
+    func_mask: NDArray[np.bool_],
+) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
     n = func_mask.shape[0]
     rows: list[int] = []
     cols: list[int] = []
@@ -140,6 +144,34 @@ def data_module_coords(version: int) -> tuple[NDArray[np.intp], NDArray[np.intp]
 
 
 @lru_cache(maxsize=40)
+def data_module_coords(version: int) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
+    """Return (rows, cols) arrays of data module coordinates in zigzag scan order."""
+    _, func_mask = build_base_grid(version)
+    return _zigzag_coords_from_func_mask(func_mask)
+
+
+def build_audio_base_grid(
+    version: int,
+) -> tuple[NDArray[np.uint8], NDArray[np.float64], NDArray[np.bool_]]:
+    """Build (cmy, rgb_float, func_mask) base grid with 48 multi-level pilot patches."""
+    cmy, func_mask = build_base_grid(version)
+    rgb_float = (1.0 - cmy).astype(np.float64)
+    tl, tr, bl = audio_pilot_coords(version)
+    for corner_pts in (tl, tr, bl):
+        for idx, (r, c) in enumerate(corner_pts):
+            rgb_float[r, c] = AUDIO_PILOT_FLOAT_RGB[idx]
+            func_mask[r, c] = True
+    return cmy, rgb_float, func_mask
+
+
+@lru_cache(maxsize=40)
+def audio_data_module_coords(version: int) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
+    """Return (rows, cols) arrays of 6-bit audio module coordinates in zigzag order."""
+    _, _, func_mask = build_audio_base_grid(version)
+    return _zigzag_coords_from_func_mask(func_mask)
+
+
+@lru_cache(maxsize=40)
 def mask_patterns(version: int) -> NDArray[np.uint8]:
     """Return precomputed 8 custom low-frequency ColorQR masks of shape (8, N, N)."""
     n = grid_size(version)
@@ -157,18 +189,25 @@ def mask_patterns(version: int) -> NDArray[np.uint8]:
 
 
 def place_format_info_channel(
-    plane: NDArray[np.uint8], ec_level, mask_idx: int
+    plane: NDArray[np.uint8],
+    ec_level,
+    mask_idx: int,
+    *,
+    format_mask: int = _FORMAT_MASK,
+    light_val: int = 0,
+    dark_val: int = 1,
 ) -> None:
     """Write 15-bit BCH format info into both format info regions of a single channel plane."""
     n = plane.shape[0]
-    code15 = encode_format_bits(ec_level, mask_idx)
+    code15 = encode_format_bits(ec_level, mask_idx, format_mask=format_mask)
     copy1, copy2 = format_info_coords(n)
     for idx in range(15):
         bit = (code15 >> (14 - idx)) & 1
+        val = dark_val if bit else light_val
         r1, c1 = copy1[idx]
         r2, c2 = copy2[idx]
-        plane[r1, c1] = bit
-        plane[r2, c2] = bit
+        plane[r1, c1] = val
+        plane[r2, c2] = val
 
 
 def read_format_info_samples(
@@ -430,3 +469,153 @@ def select_best_masks_and_apply(
         axis=-1,
     )
     return out, best_masks
+
+
+_AUDIO_LEVEL_SCALES: tuple[int, int, int] = (7, 3, 21)
+
+
+def pack_codewords_to_audio_levels(
+    codewords: bytes, num_audio_modules: int
+) -> NDArray[np.uint8]:
+    """Unpack RS codewords MSB-first into Gray-coded (R:0..3, G:0..7, B:0..1) levels."""
+    cw_arr = np.frombuffer(codewords, dtype=np.uint8)
+    bits = np.unpackbits(cw_arr, bitorder="big")
+    needed = num_audio_modules * 6
+    if bits.size > needed:
+        raise ValueError(f"Codewords ({bits.size} bits) exceed {needed} audio module bits")
+    if bits.size < needed:
+        padded = np.zeros(needed, dtype=np.uint8)
+        padded[: bits.size] = bits
+        bits = padded
+    mat = bits.reshape(num_audio_modules, 6)
+
+    r_g1 = mat[:, 0]
+    r_g0 = mat[:, 1]
+    r_lvl = (r_g1 << 1) | (r_g1 ^ r_g0)
+
+    g_b2 = mat[:, 2]
+    g_b1 = g_b2 ^ mat[:, 3]
+    g_b0 = g_b1 ^ mat[:, 4]
+    g_lvl = (g_b2 << 2) | (g_b1 << 1) | g_b0
+
+    b_lvl = mat[:, 5]
+    return np.stack([r_lvl, g_lvl, b_lvl], axis=-1).astype(np.uint8)
+
+
+def unpack_audio_levels_to_codewords(
+    levels: NDArray[np.uint8], total_codewords: int
+) -> bytes:
+    """Pack Gray-coded (num_audio_modules, 3) integer levels into RS codewords."""
+    r_lvl = levels[:, 0] & 3
+    g_lvl = levels[:, 1] & 7
+    b_lvl = levels[:, 2] & 1
+
+    r_gray = r_lvl ^ (r_lvl >> 1)
+    g_gray = g_lvl ^ (g_lvl >> 1)
+
+    bits = np.empty((levels.shape[0], 6), dtype=np.uint8)
+    bits[:, 0] = (r_gray >> 1) & 1
+    bits[:, 1] = r_gray & 1
+    bits[:, 2] = (g_gray >> 2) & 1
+    bits[:, 3] = (g_gray >> 1) & 1
+    bits[:, 4] = g_gray & 1
+    bits[:, 5] = b_lvl
+
+    flat = bits.reshape(-1)
+    needed_bits = total_codewords * 8
+    if flat.size < needed_bits:
+        raise ValueError(f"Not enough audio bits ({flat.size}) for {total_codewords} codewords")
+    return np.packbits(flat[:needed_bits], bitorder="big").tobytes()
+
+
+def _audio_channel_optical_score(
+    level_plane: NDArray[np.uint8],
+    ch: int,
+    num_levels: int,
+    data_region: NDArray[np.bool_],
+    h_ok: NDArray[np.bool_],
+    v_ok: NDArray[np.bool_],
+) -> int:
+    max_lvl = num_levels - 1
+    p_i = level_plane.astype(np.int64)
+    diff_sum = int(
+        np.sum(np.abs(p_i[:, 1:][h_ok] - p_i[:, :-1][h_ok]))
+        + np.sum(np.abs(p_i[1:, :][v_ok] - p_i[:-1, :][v_ok]))
+    )
+    edge_cost = diff_sum * _AUDIO_LEVEL_SCALES[ch] * _CHANNEL_WEIGHTS[ch]
+    data_count = int(np.count_nonzero(data_region))
+    sum_lvl = int(np.sum(p_i[data_region]))
+    balance_dev = (abs(2 * sum_lvl - max_lvl * data_count) * 1000) // (2 * max_lvl * data_count)
+    luma_ff = 0
+    if ch == 1:
+        dark_bin = (level_plane < (num_levels // 2)).astype(np.uint8)
+        luma_ff = _count_false_finders_1d(dark_bin) + _count_false_finders_1d(dark_bin.T)
+    return edge_cost + 10 * balance_dev + 40 * luma_ff
+
+
+def select_best_audio_masks_and_apply(
+    base_rgb_float: NDArray[np.float64],
+    base_levels: NDArray[np.uint8],
+    func_mask: NDArray[np.bool_],
+    ec_level,
+    forced_masks: tuple[int, int, int] | None = None,
+) -> tuple[NDArray[np.float64], tuple[int, int, int]]:
+    """Select best per-channel Gray-polarity mask (0..7) and place AUDIO_FORMAT_MASK info."""
+    n = base_rgb_float.shape[0]
+    version = (n - 21) // 4 + 1
+    patterns = mask_patterns(version)
+    data_region = ~func_mask
+    h_ok = data_region[:, 1:] & data_region[:, :-1]
+    v_ok = data_region[1:, :] & data_region[:-1, :]
+
+    fmt_mask = np.zeros((n, n), dtype=np.bool_)
+    c1, c2 = format_info_coords(n)
+    for r_f, c_f in c1 + c2:
+        fmt_mask[r_f, c_f] = True
+    write_mask = data_region | fmt_mask
+
+    out_float = base_rgb_float.copy()
+    chosen: list[int] = []
+
+    for ch, num_levels in enumerate(AUDIO_CHANNEL_LEVELS):
+        max_lvl = num_levels - 1
+        plane_unmasked = base_levels[:, :, ch]
+        if forced_masks is not None:
+            best_m = forced_masks[ch]
+        else:
+            best_m = 0
+            best_score = 10**18
+            for m in range(8):
+                cand = plane_unmasked.copy()
+                cand_mask = data_region & (patterns[m] == 1)
+                cand[cand_mask] = max_lvl - cand[cand_mask]
+                place_format_info_channel(
+                    cand,
+                    ec_level,
+                    m,
+                    format_mask=AUDIO_FORMAT_MASK,
+                    light_val=max_lvl,
+                    dark_val=0,
+                )
+                sc = _audio_channel_optical_score(
+                    cand, ch, num_levels, data_region, h_ok, v_ok
+                )
+                if sc < best_score:
+                    best_score = sc
+                    best_m = m
+
+        chosen.append(best_m)
+        final_lvl = plane_unmasked.copy()
+        cand_mask = data_region & (patterns[best_m] == 1)
+        final_lvl[cand_mask] = max_lvl - final_lvl[cand_mask]
+        place_format_info_channel(
+            final_lvl,
+            ec_level,
+            best_m,
+            format_mask=AUDIO_FORMAT_MASK,
+            light_val=max_lvl,
+            dark_val=0,
+        )
+        out_float[:, :, ch][write_mask] = final_lvl[write_mask].astype(np.float64) / float(max_lvl)
+
+    return out_float, (chosen[0], chosen[1], chosen[2])

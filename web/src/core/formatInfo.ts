@@ -10,7 +10,8 @@ const EC_TO_BITS: Record<ECLevel, number> = {
 const ALL_EC_LEVELS: readonly ECLevel[] = [ECLevel.L, ECLevel.M, ECLevel.Q, ECLevel.H];
 
 const FORMAT_POLY = 0x537;
-const FORMAT_MASK = 0x5412;
+export const FORMAT_MASK = 0x5412;
+export const AUDIO_FORMAT_MASK = 0x2b2a; // Balanced coset (d_min >= 5 per copy / 30 bits total)
 const VERSION_POLY = 0x1f25;
 
 function popcount32(x: number): number {
@@ -20,7 +21,11 @@ function popcount32(x: number): number {
   return ((((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24) & 0xff;
 }
 
-export function encodeFormatBits(ecLevel: ECLevel, maskIdx: number): number {
+export function encodeFormatBits(
+  ecLevel: ECLevel,
+  maskIdx: number,
+  formatMask = FORMAT_MASK,
+): number {
   if (maskIdx < 0 || maskIdx > 7 || !Number.isInteger(maskIdx)) {
     throw new Error(`Mask index must be in 0..7, got ${maskIdx}`);
   }
@@ -31,15 +36,20 @@ export function encodeFormatBits(ecLevel: ECLevel, maskIdx: number): number {
       rem ^= FORMAT_POLY << (bit - 10);
     }
   }
-  return ((data5 << 10) | rem) ^ FORMAT_MASK;
+  return ((data5 << 10) | rem) ^ formatMask;
 }
 
-const FORMAT_TABLE: Record<ECLevel, readonly number[]> = {
-  L: Array.from({ length: 8 }, (_, m) => encodeFormatBits(ECLevel.L, m)),
-  M: Array.from({ length: 8 }, (_, m) => encodeFormatBits(ECLevel.M, m)),
-  Q: Array.from({ length: 8 }, (_, m) => encodeFormatBits(ECLevel.Q, m)),
-  H: Array.from({ length: 8 }, (_, m) => encodeFormatBits(ECLevel.H, m)),
-};
+function buildFormatTable(formatMask: number): Record<ECLevel, readonly number[]> {
+  return {
+    L: Array.from({ length: 8 }, (_, m) => encodeFormatBits(ECLevel.L, m, formatMask)),
+    M: Array.from({ length: 8 }, (_, m) => encodeFormatBits(ECLevel.M, m, formatMask)),
+    Q: Array.from({ length: 8 }, (_, m) => encodeFormatBits(ECLevel.Q, m, formatMask)),
+    H: Array.from({ length: 8 }, (_, m) => encodeFormatBits(ECLevel.H, m, formatMask)),
+  };
+}
+
+const FORMAT_TABLE = buildFormatTable(FORMAT_MASK);
+const AUDIO_FORMAT_TABLE = buildFormatTable(AUDIO_FORMAT_MASK);
 
 export function decodeFormatInfoChannels(
   channelPairs: readonly [
@@ -47,18 +57,25 @@ export function decodeFormatInfoChannels(
     readonly [number, number],
     readonly [number, number],
   ],
+  formatMask = FORMAT_MASK,
 ): {
   readonly ecLevel: ECLevel;
   readonly masks: readonly [number, number, number];
   readonly totalBitErrors: number;
 } {
+  const table =
+    formatMask === FORMAT_MASK
+      ? FORMAT_TABLE
+      : formatMask === AUDIO_FORMAT_MASK
+        ? AUDIO_FORMAT_TABLE
+        : buildFormatTable(formatMask);
   let bestEc: ECLevel | null = null;
   let bestMasks: [number, number, number] = [0, 0, 0];
   let bestTotalDist = 999;
   let bestMaxChDist = 999;
 
   for (const ec of ALL_EC_LEVELS) {
-    const codes = FORMAT_TABLE[ec];
+    const codes = table[ec];
     const chMasks: [number, number, number] = [0, 0, 0];
     let totalD = 0;
     let maxChD = 0;
@@ -102,6 +119,27 @@ export function decodeFormatInfoChannels(
     masks: bestMasks,
     totalBitErrors: bestTotalDist,
   };
+}
+
+export function decodeFormatInfoAuto(
+  channelPairs: readonly [
+    readonly [number, number],
+    readonly [number, number],
+    readonly [number, number],
+  ],
+): {
+  readonly ecLevel: ECLevel;
+  readonly masks: readonly [number, number, number];
+  readonly totalBitErrors: number;
+  readonly isAudio: boolean;
+} {
+  try {
+    const std = decodeFormatInfoChannels(channelPairs, FORMAT_MASK);
+    return { ...std, isAudio: false };
+  } catch {
+    const aud = decodeFormatInfoChannels(channelPairs, AUDIO_FORMAT_MASK);
+    return { ...aud, isAudio: true };
+  }
 }
 
 export function encodeVersionBits(version: number): number {

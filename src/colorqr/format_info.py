@@ -14,11 +14,17 @@ EC_TO_BITS: dict[ECLevel, int] = {
 
 _FORMAT_POLY = 0x537
 _FORMAT_MASK = 0x5412
+AUDIO_FORMAT_MASK = 0x2B2A  # Balanced coset (d_min >= 5 per copy / 30 bits across 3 channels)
 
 _VERSION_POLY = 0x1F25
 
 
-def encode_format_bits(ec_level: ECLevel, mask_idx: int) -> int:
+def encode_format_bits(
+    ec_level: ECLevel,
+    mask_idx: int,
+    *,
+    format_mask: int = _FORMAT_MASK,
+) -> int:
     """Encode (ec_level, mask_idx in 0..7) into 15-bit BCH(15,5) integer."""
     if not (0 <= mask_idx <= 7):
         raise ValueError(f"Mask index must be in 0..7, got {mask_idx}")
@@ -27,37 +33,41 @@ def encode_format_bits(ec_level: ECLevel, mask_idx: int) -> int:
     for bit in range(14, 9, -1):
         if (rem >> bit) & 1:
             rem ^= _FORMAT_POLY << (bit - 10)
-    return ((data5 << 10) | rem) ^ _FORMAT_MASK
+    return ((data5 << 10) | rem) ^ format_mask
 
 
 _FORMAT_TABLE: dict[ECLevel, tuple[int, ...]] = {
-    ec: tuple(encode_format_bits(ec, m) for m in range(8)) for ec in ECLevel
+    ec: tuple(encode_format_bits(ec, m, format_mask=_FORMAT_MASK) for m in range(8))
+    for ec in ECLevel
+}
+_AUDIO_FORMAT_TABLE: dict[ECLevel, tuple[int, ...]] = {
+    ec: tuple(encode_format_bits(ec, m, format_mask=AUDIO_FORMAT_MASK) for m in range(8))
+    for ec in ECLevel
 }
 
 
 def decode_format_info_channels(
     channel_pairs: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
+    *,
+    format_mask: int = _FORMAT_MASK,
 ) -> tuple[ECLevel, tuple[int, int, int], int]:
-    """Jointly decode Format Info across C, M, Y channels (2x15 bits each).
+    """Jointly decode Format Info across C, M, Y channels (2x15 bits each)."""
+    if format_mask == _FORMAT_MASK:
+        table = _FORMAT_TABLE
+    elif format_mask == AUDIO_FORMAT_MASK:
+        table = _AUDIO_FORMAT_TABLE
+    else:
+        table = {
+            ec: tuple(encode_format_bits(ec, m, format_mask=format_mask) for m in range(8))
+            for ec in ECLevel
+        }
 
-    All 3 channels share the same EC level, while each channel independently
-    selects its own mask index in 0..7.
-
-    Args:
-        channel_pairs: ((c1, c2), (m1, m2), (y1, y2)) where each integer is 15 bits.
-
-    Returns:
-        (ec_level, (mask_c, mask_m, mask_y), total_bit_errors)
-
-    Raises:
-        FormatError: If no candidate satisfies reliability thresholds.
-    """
     best_ec: ECLevel | None = None
     best_masks: tuple[int, int, int] = (0, 0, 0)
     best_total_dist = 999
     best_max_ch_dist = 999
 
-    for ec, codes in _FORMAT_TABLE.items():
+    for ec, codes in table.items():
         ch_masks: list[int] = []
         ch_dists: list[int] = []
         for copy1, copy2 in channel_pairs:
@@ -88,6 +98,22 @@ def decode_format_info_channels(
         )
 
     return best_ec, best_masks, best_total_dist
+
+
+def decode_format_info_auto(
+    channel_pairs: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
+) -> tuple[ECLevel, tuple[int, int, int], int, bool]:
+    """Try standard (0x5412) and audio-float (0x2BED) format masks automatically."""
+    try:
+        ec, masks, dist = decode_format_info_channels(
+            channel_pairs, format_mask=_FORMAT_MASK
+        )
+        return ec, masks, dist, False
+    except FormatError:
+        ec, masks, dist = decode_format_info_channels(
+            channel_pairs, format_mask=AUDIO_FORMAT_MASK
+        )
+        return ec, masks, dist, True
 
 
 def encode_version_bits(version: int) -> int:

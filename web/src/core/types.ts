@@ -42,6 +42,22 @@ export const ECLevel = {
 
 export type ECLevel = (typeof ECLevel)[keyof typeof ECLevel];
 
+export const AudioProfile = {
+  LONG: "long",
+  BALANCED: "balanced",
+  CLEAR: "clear",
+} as const;
+
+export type AudioProfile = (typeof AudioProfile)[keyof typeof AudioProfile];
+
+export function parseAudioProfile(value: string): AudioProfile {
+  const lower = value.toLowerCase();
+  if (lower === "long" || lower === "balanced" || lower === "clear") {
+    return lower;
+  }
+  throw new Error(`Invalid audio profile: ${value} (expected long, balanced, or clear)`);
+}
+
 export function parseECLevel(value: string): ECLevel {
   const upper = value.toUpperCase();
   if (upper === "L" || upper === "M" || upper === "Q" || upper === "H") {
@@ -94,6 +110,22 @@ export interface ColorQRMatrix {
   readonly size: number;
   /** Row-major (size * size * 3) binary CMY values (0 or 1), channel order (C, M, Y). */
   readonly cmy: Uint8Array;
+  readonly isAudio?: boolean;
+  /** Optional row-major (size * size * 3) floating-point sRGB values in [0, 1]. */
+  readonly rgbFloat?: Float32Array | null;
+}
+
+export interface AudioDecodeInfo {
+  readonly sampleRate: number;
+  readonly bitsPerSample: number;
+  readonly profile: AudioProfile;
+  readonly pcm16: Int16Array;
+  readonly durationSec: number;
+  readonly totalFrames: number;
+  readonly plcFrames: number;
+  readonly failedRsBlocks: number;
+  readonly totalRsBlocks: number;
+  readonly audioDataBytes: number;
 }
 
 export interface DecodeResult {
@@ -107,6 +139,7 @@ export interface DecodeResult {
   readonly correctedErrors: number;
   readonly formatBitErrors: number;
   readonly extension: string | null;
+  readonly audio?: AudioDecodeInfo | null;
 }
 
 export type CompressMode = "auto" | "on" | "off";

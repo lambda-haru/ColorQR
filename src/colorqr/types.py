@@ -46,6 +46,25 @@ class ECLevel(str, Enum):
             raise ValueError(f"Invalid EC level: {value!r} (expected L, M, Q, or H)") from exc
 
 
+class AudioProfile(str, Enum):
+    """Preset bitrate/bandwidth profiles for continuous float Audio ColorQR."""
+
+    LONG = "long"          # 6000 Hz, 2-bit ADPCM (~12.6 kbps)
+    BALANCED = "balanced"  # 6000 Hz, 3-bit ADPCM (~18.6 kbps)
+    CLEAR = "clear"        # 8000 Hz, 4-bit ADPCM (~32.8 kbps)
+
+    @classmethod
+    def parse(cls, value: str | AudioProfile) -> AudioProfile:
+        if isinstance(value, AudioProfile):
+            return value
+        try:
+            return cls(value.lower())
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid audio profile: {value!r} (expected long, balanced, or clear)"
+            ) from exc
+
+
 class Mode(IntEnum):
     """4-bit mode indicators for ColorQR data encoding."""
 
@@ -84,6 +103,8 @@ class ColorQRMatrix:
     ec_level: ECLevel
     masks: tuple[int, int, int]
     cmy: NDArray[np.uint8]
+    is_audio: bool = False
+    rgb_float: NDArray[np.float32] | None = None
 
     @property
     def size(self) -> int:
@@ -91,8 +112,26 @@ class ColorQRMatrix:
         return int(self.cmy.shape[0])
 
     def to_rgb_array(self) -> NDArray[np.uint8]:
-        """Convert (N, N, 3) CMY bits to ideal (N, N, 3) sRGB uint8 array."""
+        """Convert matrix to ideal (N, N, 3) sRGB uint8 array."""
+        if self.rgb_float is not None:
+            return np.rint(np.clip(self.rgb_float, 0.0, 1.0) * 255.0).astype(np.uint8)
         return ((1 - self.cmy) * 255).astype(np.uint8)
+
+
+@dataclass(frozen=True)
+class AudioDecodeInfo:
+    """Decoded audio metadata, waveform samples, and RS/PLC recovery statistics."""
+
+    sample_rate: int
+    bits_per_sample: int
+    profile: AudioProfile
+    pcm16: NDArray[np.int16]
+    duration_sec: float
+    total_frames: int
+    plc_frames: int
+    failed_rs_blocks: int
+    total_rs_blocks: int
+    audio_data_bytes: int
 
 
 @dataclass(frozen=True)
@@ -108,10 +147,17 @@ class DecodeResult:
     corrected_errors: int
     format_bit_errors: int
     extension: str | None = None
+    audio: AudioDecodeInfo | None = None
+
+    @property
+    def is_audio(self) -> bool:
+        return self.audio is not None
 
     @property
     def text(self) -> str | None:
-        """Decode payload bytes as UTF-8 if valid, otherwise None."""
+        """Decode payload bytes as UTF-8 if valid non-audio payload, otherwise None."""
+        if self.audio is not None:
+            return None
         try:
             return self.data.decode("utf-8")
         except UnicodeDecodeError:

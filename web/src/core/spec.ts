@@ -260,3 +260,99 @@ export function getRSSpec(version: number, ecLevelInput: ECLevel | string): RSSp
     totalCodewords: totalDataCodewords + totalEcCodewords,
   };
 }
+
+export const MIN_AUDIO_VERSION = 4;
+export const AUDIO_BITS_PER_MODULE = 6;
+export const AUDIO_CHANNEL_LEVELS: readonly [number, number, number] = [4, 8, 2];
+export const AUDIO_PILOT_COUNT = 48;
+
+export const AUDIO_PILOT_FLOAT_RGB: readonly (readonly [number, number, number])[] = [
+  [0.0, 0.0, 0.0],
+  [0.0, 1.0 / 7, 0.0],
+  [0.0, 2.0 / 7, 0.0],
+  [0.0, 3.0 / 7, 0.0],
+  [0.0, 1.0, 0.0],
+  [0.0, 6.0 / 7, 0.0],
+  [0.0, 5.0 / 7, 0.0],
+  [0.0, 4.0 / 7, 0.0],
+  [1.0 / 3, 5.0 / 7, 1.0],
+  [2.0 / 3, 5.0 / 7, 1.0],
+  [1.0 / 3, 2.0 / 7, 0.0],
+  [1.0 / 3, 0.0, 0.0],
+  [2.0 / 3, 0.0, 0.0],
+  [1.0, 0.0, 0.0],
+  [0.0, 0.0, 1.0],
+  [1.0, 1.0, 1.0],
+];
+
+const AUDIO_PARITY_RATIO: Record<ECLevel, number> = {
+  L: 0.2,
+  M: 0.34,
+  Q: 0.46,
+  H: 0.56,
+};
+
+export function audioPilotCoords(version: number): readonly [
+  readonly [number, number][],
+  readonly [number, number][],
+  readonly [number, number][],
+] {
+  if (version < MIN_AUDIO_VERSION || version > MAX_VERSION || !Number.isInteger(version)) {
+    throw new Error(`Audio ColorQR requires version in ${MIN_AUDIO_VERSION}..${MAX_VERSION}, got ${version}`);
+  }
+  const n = gridSize(version);
+  const tl: [number, number][] = [];
+  const tr: [number, number][] = [];
+  const bl: [number, number][] = [];
+  for (let dr = 0; dr < 4; dr++) {
+    for (let dc = 0; dc < 4; dc++) {
+      tl.push([9 + dr, 9 + dc]);
+      tr.push([9 + dr, n - 13 + dc]);
+      bl.push([n - 13 + dr, 9 + dc]);
+    }
+  }
+  return [tl, tr, bl];
+}
+
+export function audioDataModuleCount(version: number): number {
+  if (version < MIN_AUDIO_VERSION || version > MAX_VERSION || !Number.isInteger(version)) {
+    throw new Error(`Audio ColorQR requires version in ${MIN_AUDIO_VERSION}..${MAX_VERSION}, got ${version}`);
+  }
+  return dataModuleCount(version) - AUDIO_PILOT_COUNT;
+}
+
+export function getAudioRSSpec(version: number, ecLevelInput: ECLevel | string): RSSpec {
+  const ecLevel = parseECLevel(ecLevelInput);
+  const audioMods = audioDataModuleCount(version);
+  const totalBytes = Math.floor((audioMods * AUDIO_BITS_PER_MODULE) / 8);
+  const maxBlockTotal = 240;
+  const totalBlocks = Math.max(1, Math.ceil(totalBytes / maxBlockTotal));
+  const baseLen = Math.floor(totalBytes / totalBlocks);
+  const rem = totalBytes % totalBlocks;
+  const g2Blocks = rem;
+  const g1Blocks = totalBlocks - rem;
+
+  const rawEc = Math.round(baseLen * AUDIO_PARITY_RATIO[ecLevel]);
+  let ecPerBlock = Math.max(6, Math.floor(rawEc / 2) * 2);
+  ecPerBlock = Math.min(ecPerBlock, Math.max(6, baseLen - 8));
+  if ((ecPerBlock & 1) === 1) ecPerBlock--;
+
+  const g1Data = baseLen - ecPerBlock;
+  const g2Data = g2Blocks > 0 ? baseLen + 1 - ecPerBlock : 0;
+  const totalDataCodewords = g1Blocks * g1Data + g2Blocks * g2Data;
+  const totalEcCodewords = totalBlocks * ecPerBlock;
+
+  return {
+    version,
+    ecLevel,
+    ecPerBlock,
+    g1Blocks,
+    g1Data,
+    g2Blocks,
+    g2Data,
+    totalBlocks,
+    totalDataCodewords,
+    totalEcCodewords,
+    totalCodewords: totalDataCodewords + totalEcCodewords,
+  };
+}

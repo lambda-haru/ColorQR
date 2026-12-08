@@ -1,11 +1,16 @@
 import {
+  AUDIO_FORMAT_MASK,
+  FORMAT_MASK,
   encodeFormatBits,
   encodeVersionBits,
   formatInfoCoords,
   versionInfoCoords,
 } from "./formatInfo.ts";
 import {
+  AUDIO_CHANNEL_LEVELS,
+  AUDIO_PILOT_FLOAT_RGB,
   alignmentCenters,
+  audioPilotCoords,
   gridSize,
 } from "./spec.ts";
 import type { ECLevel } from "./types.ts";
@@ -144,12 +149,7 @@ export function buildBaseGrid(version: number): {
   return { cmy, funcMask, size: n };
 }
 
-const dataCoordCache = new Map<number, Int32Array>();
-
-export function dataModuleIndices(version: number): Int32Array {
-  const cached = dataCoordCache.get(version);
-  if (cached) return cached;
-  const { funcMask, size: n } = buildBaseGrid(version);
+function zigzagIndicesFromFuncMask(funcMask: Uint8Array, n: number): Int32Array {
   const indices: number[] = [];
   let col = n - 1;
   let goingUp = true;
@@ -169,8 +169,54 @@ export function dataModuleIndices(version: number): Int32Array {
     col -= 2;
     goingUp = !goingUp;
   }
-  const arr = Int32Array.from(indices);
+  return Int32Array.from(indices);
+}
+
+const dataCoordCache = new Map<number, Int32Array>();
+
+export function dataModuleIndices(version: number): Int32Array {
+  const cached = dataCoordCache.get(version);
+  if (cached) return cached;
+  const { funcMask, size: n } = buildBaseGrid(version);
+  const arr = zigzagIndicesFromFuncMask(funcMask, n);
   dataCoordCache.set(version, arr);
+  return arr;
+}
+
+export function buildAudioBaseGrid(version: number): {
+  readonly cmy: Uint8Array;
+  readonly rgbFloat: Float64Array;
+  readonly funcMask: Uint8Array;
+  readonly size: number;
+} {
+  const { cmy, funcMask, size: n } = buildBaseGrid(version);
+  const rgbFloat = new Float64Array(n * n * 3);
+  for (let i = 0; i < rgbFloat.length; i++) {
+    rgbFloat[i] = 1 - cmy[i];
+  }
+  const [tl, tr, bl] = audioPilotCoords(version);
+  for (const pts of [tl, tr, bl]) {
+    for (let idx = 0; idx < pts.length; idx++) {
+      const [r, c] = pts[idx];
+      const cell = r * n + c;
+      const [pr, pg, pb] = AUDIO_PILOT_FLOAT_RGB[idx];
+      rgbFloat[cell * 3] = pr;
+      rgbFloat[cell * 3 + 1] = pg;
+      rgbFloat[cell * 3 + 2] = pb;
+      funcMask[cell] = 1;
+    }
+  }
+  return { cmy, rgbFloat, funcMask, size: n };
+}
+
+const audioDataCoordCache = new Map<number, Int32Array>();
+
+export function audioDataModuleIndices(version: number): Int32Array {
+  const cached = audioDataCoordCache.get(version);
+  if (cached) return cached;
+  const { funcMask, size: n } = buildAudioBaseGrid(version);
+  const arr = zigzagIndicesFromFuncMask(funcMask, n);
+  audioDataCoordCache.set(version, arr);
   return arr;
 }
 
@@ -213,15 +259,19 @@ export function placeFormatInfoPlane(
   n: number,
   ecLevel: ECLevel,
   maskIdx: number,
+  formatMask = FORMAT_MASK,
+  lightVal = 0,
+  darkVal = 1,
 ): void {
-  const code15 = encodeFormatBits(ecLevel, maskIdx);
+  const code15 = encodeFormatBits(ecLevel, maskIdx, formatMask);
   const [copy1, copy2] = formatInfoCoords(n);
   for (let idx = 0; idx < 15; idx++) {
     const bit = (code15 >> (14 - idx)) & 1;
+    const val = bit ? darkVal : lightVal;
     const [r1, c1] = copy1[idx];
     const [r2, c2] = copy2[idx];
-    plane[r1 * n + c1] = bit;
-    plane[r2 * n + c2] = bit;
+    plane[r1 * n + c1] = val;
+    plane[r2 * n + c2] = val;
   }
 }
 
@@ -640,4 +690,190 @@ export function selectBestMasksAndApply(
   }
 
   return { cmy: out, masks: bestMasks };
+}
+
+const AUDIO_LEVEL_SCALES: readonly [number, number, number] = [7, 3, 21];
+
+export function packCodewordsToAudioLevels(
+  codewords: Uint8Array,
+  numAudioModules: number,
+): Uint8Array {
+  const needed = numAudioModules * 6;
+  if (codewords.length * 8 > needed) {
+    throw new Error(`Codewords (${codewords.length * 8} bits) exceed ${needed} audio module bits`);
+  }
+  const levels = new Uint8Array(numAudioModules * 3);
+  const totalBits = codewords.length * 8;
+  const getBit = (idx: number): number => {
+    if (idx >= totalBits) return 0;
+    return (codewords[idx >> 3] >> (7 - (idx & 7))) & 1;
+  };
+
+  for (let i = 0; i < numAudioModules; i++) {
+    const b0 = getBit(i * 6);
+    const b1 = getBit(i * 6 + 1);
+    const b2 = getBit(i * 6 + 2);
+    const b3 = getBit(i * 6 + 3);
+    const b4 = getBit(i * 6 + 4);
+    const b5 = getBit(i * 6 + 5);
+
+    const rLvl = (b0 << 1) | (b0 ^ b1);
+    const gB2 = b2;
+    const gB1 = gB2 ^ b3;
+    const gB0 = gB1 ^ b4;
+    const gLvl = (gB2 << 2) | (gB1 << 1) | gB0;
+    const dst = i * 3;
+    levels[dst] = rLvl;
+    levels[dst + 1] = gLvl;
+    levels[dst + 2] = b5;
+  }
+  return levels;
+}
+
+export function unpackAudioLevelsToCodewords(
+  levels: Uint8Array,
+  totalCodewords: number,
+): Uint8Array {
+  const numModules = (levels.length / 3) | 0;
+  const neededBits = totalCodewords * 8;
+  if (numModules * 6 < neededBits) {
+    throw new Error(`Not enough audio bits (${numModules * 6}) for ${totalCodewords} codewords`);
+  }
+  const out = new Uint8Array(totalCodewords);
+  let bitPos = 0;
+  const writeBit = (b: number) => {
+    if (bitPos >= neededBits) return;
+    if (b) {
+      out[bitPos >> 3] |= 1 << (7 - (bitPos & 7));
+    }
+    bitPos++;
+  };
+
+  for (let i = 0; i < numModules && bitPos < neededBits; i++) {
+    const base = i * 3;
+    const rLvl = levels[base] & 3;
+    const gLvl = levels[base + 1] & 7;
+    const bLvl = levels[base + 2] & 1;
+
+    const rGray = rLvl ^ (rLvl >> 1);
+    const gGray = gLvl ^ (gLvl >> 1);
+
+    writeBit((rGray >> 1) & 1);
+    writeBit(rGray & 1);
+    writeBit((gGray >> 2) & 1);
+    writeBit((gGray >> 1) & 1);
+    writeBit(gGray & 1);
+    writeBit(bLvl);
+  }
+  return out;
+}
+
+function audioChannelOpticalScore(
+  levelPlane: Uint8Array,
+  ch: number,
+  numLevels: number,
+  funcMask: Uint8Array,
+  n: number,
+): number {
+  const maxLvl = numLevels - 1;
+  let diffSum = 0;
+  let dataCount = 0;
+  let sumLvl = 0;
+
+  for (let r = 0; r < n; r++) {
+    const rowOff = r * n;
+    for (let c = 0; c < n; c++) {
+      const idx = rowOff + c;
+      if (funcMask[idx] === 0) {
+        const val = levelPlane[idx];
+        dataCount++;
+        sumLvl += val;
+        if (c + 1 < n && funcMask[idx + 1] === 0) {
+          diffSum += Math.abs(val - levelPlane[idx + 1]);
+        }
+        if (r + 1 < n && funcMask[idx + n] === 0) {
+          diffSum += Math.abs(val - levelPlane[idx + n]);
+        }
+      }
+    }
+  }
+
+  const edgeCost = diffSum * AUDIO_LEVEL_SCALES[ch] * CHANNEL_WEIGHTS[ch];
+  const balanceDev = Math.floor(
+    (Math.abs(2 * sumLvl - maxLvl * dataCount) * 1000) / (2 * maxLvl * dataCount),
+  );
+  let lumaFf = 0;
+  if (ch === 1) {
+    const half = numLevels >> 1;
+    const darkBin = new Uint8Array(n * n);
+    for (let i = 0; i < n * n; i++) {
+      darkBin[i] = levelPlane[i] < half ? 1 : 0;
+    }
+    lumaFf = countFalseFindersPlane(darkBin, n);
+  }
+  return edgeCost + 10 * balanceDev + 40 * lumaFf;
+}
+
+export function selectBestAudioMasksAndApply(
+  baseRgbFloat: Float64Array,
+  baseLevels: Uint8Array,
+  funcMask: Uint8Array,
+  n: number,
+  ecLevel: ECLevel,
+  forcedMasks: readonly [number, number, number] | null = null,
+): { readonly rgbFloat: Float32Array; readonly masks: readonly [number, number, number] } {
+  const version = ((n - 21) >> 2) + 1;
+  const patterns = maskPatterns(version);
+  const nn = n * n;
+
+  const fmtMask = new Uint8Array(nn);
+  const [c1, c2] = formatInfoCoords(n);
+  for (const [r, c] of c1) fmtMask[r * n + c] = 1;
+  for (const [r, c] of c2) fmtMask[r * n + c] = 1;
+
+  const outFloat = new Float32Array(nn * 3);
+  for (let i = 0; i < outFloat.length; i++) outFloat[i] = baseRgbFloat[i];
+
+  const chosen: [number, number, number] = [0, 0, 0];
+
+  for (let ch = 0; ch < 3; ch++) {
+    const numLevels = AUDIO_CHANNEL_LEVELS[ch];
+    const maxLvl = numLevels - 1;
+
+    const buildCand = (m: number): Uint8Array => {
+      const cand = new Uint8Array(nn);
+      const pat = patterns[m];
+      for (let i = 0; i < nn; i++) {
+        const v = baseLevels[i * 3 + ch];
+        cand[i] = funcMask[i] === 0 && pat[i] === 1 ? maxLvl - v : v;
+      }
+      placeFormatInfoPlane(cand, n, ecLevel, m, AUDIO_FORMAT_MASK, maxLvl, 0);
+      return cand;
+    };
+
+    let bestM = 0;
+    if (forcedMasks !== null) {
+      bestM = forcedMasks[ch];
+    } else {
+      let bestScore = Number.MAX_SAFE_INTEGER;
+      for (let m = 0; m < 8; m++) {
+        const cand = buildCand(m);
+        const sc = audioChannelOpticalScore(cand, ch, numLevels, funcMask, n);
+        if (sc < bestScore) {
+          bestScore = sc;
+          bestM = m;
+        }
+      }
+    }
+
+    chosen[ch] = bestM;
+    const finalLvl = buildCand(bestM);
+    for (let i = 0; i < nn; i++) {
+      if (funcMask[i] === 0 || fmtMask[i] === 1) {
+        outFloat[i * 3 + ch] = finalLvl[i] / maxLvl;
+      }
+    }
+  }
+
+  return { rgbFloat: outFloat, masks: chosen };
 }

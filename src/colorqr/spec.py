@@ -446,3 +446,99 @@ def get_rs_spec(version: int, ec_level: ECLevel | str) -> RSSpec:
         g2_blocks=3 * g2_b,
         g2_data=g2_d,
     )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Level Continuous Float Audio ColorQR Specification (6 bits/module)
+# ---------------------------------------------------------------------------
+
+MIN_AUDIO_VERSION = 4
+AUDIO_BITS_PER_MODULE = 6
+AUDIO_CHANNEL_LEVELS: tuple[int, int, int] = (4, 8, 2)  # (R=4, G=8, B=2)
+
+# 16 canonical floating-point pilot colors placed at TL, TR, and BL (48 total).
+# Covers full R(4), G(8), B(2) tone curves plus pure R/G/B/W/K for 3x3 crosstalk.
+AUDIO_PILOT_FLOAT_RGB: NDArray[np.float64] = np.array(
+    [
+        [0.0, 0.0, 0.0],       #  0: Black / G0 / R0 / B0
+        [0.0, 1.0 / 7, 0.0],   #  1: G1
+        [0.0, 2.0 / 7, 0.0],   #  2: G2
+        [0.0, 3.0 / 7, 0.0],   #  3: G3
+        [0.0, 1.0, 0.0],       #  4: Green / G7
+        [0.0, 6.0 / 7, 0.0],   #  5: G6
+        [0.0, 5.0 / 7, 0.0],   #  6: G5
+        [0.0, 4.0 / 7, 0.0],   #  7: G4
+        [1.0 / 3, 5.0 / 7, 1.0],  #  8: Mix R1+G5+B1
+        [2.0 / 3, 5.0 / 7, 1.0],  #  9: Mix R2+G5+B1
+        [1.0 / 3, 2.0 / 7, 0.0],  # 10: Mix R1+G2+B0
+        [1.0 / 3, 0.0, 0.0],   # 11: R1
+        [2.0 / 3, 0.0, 0.0],   # 12: R2
+        [1.0, 0.0, 0.0],       # 13: Red / R3
+        [0.0, 0.0, 1.0],       # 14: Blue / B1
+        [1.0, 1.0, 1.0],       # 15: White / R3+G7+B1
+    ],
+    dtype=np.float64,
+)
+
+AUDIO_PILOT_COUNT = 48
+
+_AUDIO_PARITY_RATIO: dict[ECLevel, float] = {
+    ECLevel.L: 0.20,
+    ECLevel.M: 0.34,
+    ECLevel.Q: 0.46,
+    ECLevel.H: 0.56,
+}
+
+
+def audio_pilot_coords(
+    version: int,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return (tl_16, tr_16, bl_16) 4x4 pilot reference coordinates for version >= 4."""
+    if version < MIN_AUDIO_VERSION or version > MAX_VERSION:
+        raise ValueError(
+            f"Audio ColorQR requires version in {MIN_AUDIO_VERSION}..{MAX_VERSION}, got {version}"
+        )
+    n = grid_size(version)
+    tl = [(9 + dr, 9 + dc) for dr in range(4) for dc in range(4)]
+    tr = [(9 + dr, n - 13 + dc) for dr in range(4) for dc in range(4)]
+    bl = [(n - 13 + dr, 9 + dc) for dr in range(4) for dc in range(4)]
+    return tl, tr, bl
+
+
+def audio_data_module_count(version: int) -> int:
+    """Number of payload-carrying modules in an Audio ColorQR symbol."""
+    if version < MIN_AUDIO_VERSION or version > MAX_VERSION:
+        raise ValueError(
+            f"Audio ColorQR requires version in {MIN_AUDIO_VERSION}..{MAX_VERSION}, got {version}"
+        )
+    return data_module_count(version) - AUDIO_PILOT_COUNT
+
+
+def get_audio_rs_spec(version: int, ec_level: ECLevel | str) -> RSSpec:
+    """Return GF(2^8) Reed-Solomon block spec for 6-bit/module Audio ColorQR."""
+    ec = ECLevel.parse(ec_level)
+    audio_mods = audio_data_module_count(version)
+    total_bytes = (audio_mods * AUDIO_BITS_PER_MODULE) // 8
+    max_block_total = 240
+    total_blocks = max(1, (total_bytes + max_block_total - 1) // max_block_total)
+    base_len, rem = divmod(total_bytes, total_blocks)
+    g2_blocks = rem
+    g1_blocks = total_blocks - rem
+
+    raw_ec = round(base_len * _AUDIO_PARITY_RATIO[ec])
+    ec_per_blk = max(6, (raw_ec // 2) * 2)
+    ec_per_blk = min(ec_per_blk, max(6, base_len - 8))
+    if (ec_per_blk & 1) == 1:
+        ec_per_blk -= 1
+
+    g1_data = base_len - ec_per_blk
+    g2_data = (base_len + 1 - ec_per_blk) if g2_blocks > 0 else 0
+    return RSSpec(
+        version=version,
+        ec_level=ec,
+        ec_per_block=ec_per_blk,
+        g1_blocks=g1_blocks,
+        g1_data=g1_data,
+        g2_blocks=g2_blocks,
+        g2_data=g2_data,
+    )

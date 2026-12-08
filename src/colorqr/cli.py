@@ -7,10 +7,15 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from colorqr.codec import capacity_info, decode_image, encode_matrix
+from colorqr.codec import (
+    capacity_info,
+    decode_image,
+    encode_audio_matrix,
+    encode_matrix,
+)
 from colorqr.compare import build_comparison_image, compare_qr, encode_standard_qr
 from colorqr.image_io import render_png
-from colorqr.types import ColorQRError, ECLevel
+from colorqr.types import AudioProfile, ColorQRError, ECLevel
 
 
 def _read_payload(args: argparse.Namespace) -> str | bytes | None:
@@ -97,6 +102,38 @@ def _cmd_encode(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_encode_audio(args: argparse.Namespace) -> int:
+    wav_path = Path(args.wav_file)
+    if not wav_path.exists():
+        raise FileNotFoundError(f"Audio file not found: {wav_path}")
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    matrix = encode_audio_matrix(
+        wav_path,
+        ec_level=args.ec,
+        version=args.version,
+        profile=args.profile,
+        target_sample_rate=args.rate,
+        bits_per_sample=args.bits,
+    )
+    img = render_png(
+        matrix,
+        module_size=args.module_size,
+        quiet_zone=args.quiet_zone,
+    )
+    img.save(out_path, format="PNG")
+    if not args.quiet:
+        print(
+            f"Encoded Audio -> {out_path} "
+            f"(V{matrix.version}-{matrix.ec_level.value}, profile={args.profile}, "
+            f"{matrix.size}x{matrix.size} modules, masks={matrix.masks}, "
+            f"image={img.width}x{img.height}px)"
+        )
+    return 0
+
+
 def _cmd_decode(args: argparse.Namespace) -> int:
     res = decode_image(
         args.image,
@@ -108,21 +145,38 @@ def _cmd_decode(args: argparse.Namespace) -> int:
         sys.stdout.buffer.write(res.data)
         sys.stdout.buffer.flush()
     else:
-        text = res.text
-        if text is not None:
-            print(text)
+        if res.audio is not None:
+            a = res.audio
+            print(
+                f"<audio: {a.duration_sec:.2f}s, {a.sample_rate}Hz, "
+                f"{a.bits_per_sample}-bit ADPCM ({a.profile.value}), "
+                f"plc={a.plc_frames}/{a.total_frames}, "
+                f"rs_failed={a.failed_rs_blocks}/{a.total_rs_blocks}>"
+            )
         else:
-            ext_part = f" (.{res.extension})" if res.extension else ""
-            print(f"<binary {len(res.data)} bytes{ext_part}: {res.data[:32].hex()}...>")
+            text = res.text
+            if text is not None:
+                print(text)
+            else:
+                ext_part = f" (.{res.extension})" if res.extension else ""
+                print(f"<binary {len(res.data)} bytes{ext_part}: {res.data[:32].hex()}...>")
 
     if args.info:
         modes_str = ",".join(m.name for m in res.modes) if res.modes else "NONE"
         ext_info = f" ext={res.extension}" if res.extension is not None else ""
+        audio_info = ""
+        if res.audio is not None:
+            a = res.audio
+            audio_info = (
+                f" audio={a.profile.value} rate={a.sample_rate}hz "
+                f"duration={a.duration_sec:.2f}s plc={a.plc_frames}/{a.total_frames} "
+                f"rs_failed={a.failed_rs_blocks}/{a.total_rs_blocks}"
+            )
         print(
             f"[info] version={res.version} ec={res.ec_level.value} "
             f"masks={res.masks} modes={modes_str} compressed={res.compressed} "
             f"bytes={len(res.data)} rs_errors={res.corrected_errors} "
-            f"fmt_bit_errors={res.format_bit_errors}{ext_info}",
+            f"fmt_bit_errors={res.format_bit_errors}{ext_info}{audio_info}",
             file=sys.stderr if args.raw else sys.stdout,
         )
     return 0
@@ -260,6 +314,30 @@ def build_parser() -> argparse.ArgumentParser:
     _add_extension_args(p_enc)
     p_enc.add_argument("-q", "--quiet", action="store_true", help="Suppress status output")
     p_enc.set_defaults(func=_cmd_encode)
+
+    p_aud = sub.add_parser("encode-audio", help="Encode a WAV audio file to a Float ColorQR PNG")
+    p_aud.add_argument("wav_file", help="Input WAV audio file path")
+    p_aud.add_argument("-o", "--output", required=True, help="Output PNG file path")
+    p_aud.add_argument("-e", "--ec", default="M", choices=["L", "M", "Q", "H"], help="EC level")
+    p_aud.add_argument("-v", "--version", type=int, default=None, help="Force QR version (4..40)")
+    p_aud.add_argument(
+        "--profile",
+        default="balanced",
+        choices=[p.value for p in AudioProfile],
+        help="Audio bitrate/quality preset (default: balanced)",
+    )
+    p_aud.add_argument("--rate", type=int, default=None, help="Override target sample rate (Hz)")
+    p_aud.add_argument(
+        "--bits",
+        type=int,
+        default=None,
+        choices=[2, 3, 4],
+        help="Override ADPCM bits per sample (2, 3, or 4)",
+    )
+    p_aud.add_argument("--module-size", type=int, default=10, help="Pixels per module (default: 10)")
+    p_aud.add_argument("--quiet-zone", type=int, default=4, help="Quiet zone in modules (default: 4)")
+    p_aud.add_argument("-q", "--quiet", action="store_true", help="Suppress status output")
+    p_aud.set_defaults(func=_cmd_encode_audio)
 
     p_dec = sub.add_parser("decode", help="Decode a ColorQR PNG image")
     p_dec.add_argument("image", help="Input PNG image path")

@@ -281,10 +281,13 @@ export function rsEncodeAndInterleave(data: Uint8Array, spec: RSSpec): Uint8Arra
   return out;
 }
 
-export function rsDeinterleaveAndDecode(
+function deinterleaveBlocks(
   codewords: Uint8Array,
   spec: RSSpec,
-): { readonly data: Uint8Array; readonly correctedErrors: number } {
+): {
+  readonly blockLengths: number[];
+  readonly fullBlocks: Uint8Array[];
+} {
   if (codewords.length !== spec.totalCodewords) {
     throw new Error(`Expected ${spec.totalCodewords} total codewords, got ${codewords.length}`);
   }
@@ -310,6 +313,15 @@ export function rsDeinterleaveAndDecode(
     }
   }
 
+  return { blockLengths, fullBlocks };
+}
+
+export function rsDeinterleaveAndDecode(
+  codewords: Uint8Array,
+  spec: RSSpec,
+): { readonly data: Uint8Array; readonly correctedErrors: number } {
+  const { fullBlocks } = deinterleaveBlocks(codewords, spec);
+
   const decoded = new Uint8Array(spec.totalDataCodewords);
   let outPos = 0;
   let totalCorrected = 0;
@@ -321,4 +333,48 @@ export function rsDeinterleaveAndDecode(
   }
 
   return { data: decoded, correctedErrors: totalCorrected };
+}
+
+export function rsDeinterleaveAndDecodeTolerant(
+  codewords: Uint8Array,
+  spec: RSSpec,
+): {
+  readonly data: Uint8Array;
+  readonly validMask: Uint8Array;
+  readonly correctedErrors: number;
+  readonly failedBlocks: number;
+} {
+  const { blockLengths, fullBlocks } = deinterleaveBlocks(codewords, spec);
+  const decoded = new Uint8Array(spec.totalDataCodewords);
+  const validMask = new Uint8Array(spec.totalDataCodewords);
+
+  let outPos = 0;
+  let totalCorrected = 0;
+  let failedBlocks = 0;
+
+  for (let b = 0; b < spec.totalBlocks; b++) {
+    const bLen = blockLengths[b];
+    try {
+      const { data: blkData, corrected } = rsDecodeBlock(fullBlocks[b], spec.ecPerBlock);
+      decoded.set(blkData, outPos);
+      validMask.fill(1, outPos, outPos + bLen);
+      totalCorrected += corrected;
+    } catch (err) {
+      if (!(err instanceof ReedSolomonError)) throw err;
+      decoded.set(fullBlocks[b].subarray(0, bLen), outPos);
+      failedBlocks++;
+    }
+    outPos += bLen;
+  }
+
+  if (failedBlocks === spec.totalBlocks) {
+    throw new ReedSolomonError("All Reed-Solomon blocks uncorrectable");
+  }
+
+  return {
+    data: decoded,
+    validMask,
+    correctedErrors: totalCorrected,
+    failedBlocks,
+  };
 }

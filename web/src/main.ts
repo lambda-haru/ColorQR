@@ -1,13 +1,19 @@
 import "./style.css";
-import { encodeMatrix, matrixToRgba } from "./core/codec.ts";
+import { encodeAudioMatrix, encodeMatrix, matrixToRgba } from "./core/codec.ts";
 import {
   extractExtensionFromFilename,
   normalizeExtension,
 } from "./core/dataEncoding.ts";
-import { type CompressMode, type DecodeResult, ECLevel } from "./core/types.ts";
+import { AudioProfile, type CompressMode, type DecodeResult, ECLevel } from "./core/types.ts";
 import { AutoZoomController } from "./vision/autoZoom.ts";
 import type { Point2D } from "./vision/homography.ts";
 import { scanRgbaFrameWithHint } from "./vision/pipeline.ts";
+import {
+  MicAudioRecorder,
+  PcmPlayer,
+  decodeAudioBlobToPcm16,
+  formatAudioTime,
+} from "./webAudio.ts";
 import type { WorkerScanRequest, WorkerScanResponse } from "./worker/scannerWorker.ts";
 
 if ("serviceWorker" in navigator) {
@@ -27,7 +33,7 @@ app.innerHTML = `
       </span>
       <h1>ColorQR</h1>
     </div>
-    <span class="badge">3-bit / MCY</span>
+    <span class="badge">MCY + Float Audio</span>
   </header>
 
   <nav class="tabs" role="tablist">
@@ -64,6 +70,20 @@ app.innerHTML = `
         <strong>読み取り結果</strong>
         <span id="result-meta" class="badge"></span>
       </div>
+      <div id="scan-audio-player" class="audio-box hidden">
+        <div class="audio-player-row">
+          <button type="button" id="btn-scan-audio-play" class="btn btn-primary">▶ 再生</button>
+          <div class="audio-progress-wrap">
+            <div class="audio-progress-track">
+              <div id="scan-audio-progress" class="audio-progress-fill"></div>
+            </div>
+            <div class="audio-time-row">
+              <span id="scan-audio-time">0:00 / 0:00</span>
+              <span id="scan-audio-stats"></span>
+            </div>
+          </div>
+        </div>
+      </div>
       <pre id="result-body" class="result-body"></pre>
       <div class="controls-row">
         <a id="btn-open-url" class="btn btn-accent hidden" target="_blank" rel="noopener noreferrer">リンクを開く</a>
@@ -75,18 +95,23 @@ app.innerHTML = `
   </section>
 
   <section id="panel-generate" class="panel">
-    <div class="field">
+    <div class="mode-switch" role="tablist" aria-label="生成モード">
+      <button type="button" class="mode-btn active" data-gen-mode="data">テキスト / ファイル</button>
+      <button type="button" class="mode-btn" data-gen-mode="audio">音声 (浮動小数)</button>
+    </div>
+
+    <div id="gen-data-field" class="field">
       <label for="gen-text">格納するテキスト</label>
       <textarea id="gen-text" placeholder="URLやテキストを入力..."></textarea>
     </div>
 
-    <div class="controls-row">
+    <div id="gen-data-file-row" class="controls-row">
       <label class="btn" for="gen-file-input">ファイルを読み込む</label>
       <input id="gen-file-input" class="sr-only-input" type="file" />
       <button type="button" id="btn-clear-file" class="btn hidden">テキスト入力に戻す</button>
     </div>
 
-    <div class="options-grid">
+    <div id="gen-data-options" class="options-grid">
       <div class="field">
         <label for="gen-ec">誤り訂正レベル</label>
         <select id="gen-ec">
@@ -102,6 +127,48 @@ app.innerHTML = `
           <option value="auto" selected>自動 (auto)</option>
           <option value="on">常に圧縮 (on)</option>
           <option value="off">無圧縮 (off)</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="gen-audio-controls" class="controls-row hidden">
+      <button type="button" id="btn-mic-record" class="btn btn-primary">録音開始</button>
+      <label class="btn" for="gen-audio-file">音声ファイルを読み込む</label>
+      <input id="gen-audio-file" class="sr-only-input" type="file" accept="audio/*" />
+      <button type="button" id="btn-clear-audio" class="btn hidden">クリア</button>
+    </div>
+
+    <div id="gen-audio-preview" class="audio-box hidden">
+      <div class="audio-player-row">
+        <button type="button" id="btn-gen-audio-play" class="btn">▶ 音声を確認再生</button>
+        <div class="audio-progress-wrap">
+          <div class="audio-progress-track">
+            <div id="gen-audio-progress" class="audio-progress-fill"></div>
+          </div>
+          <div class="audio-time-row">
+            <span id="gen-audio-time">0:00 / 0:00</span>
+            <span id="gen-audio-summary"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="gen-audio-options" class="options-grid hidden">
+      <div class="field">
+        <label for="gen-audio-profile">音声プロファイル</label>
+        <select id="gen-audio-profile">
+          <option value="balanced" selected>バランス (6kHz / 3bit · 標準)</option>
+          <option value="long">長時間 (6kHz / 2bit · 長尺)</option>
+          <option value="clear">高音質 (8kHz / 4bit · 明瞭)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="gen-audio-ec">誤り訂正レベル</label>
+        <select id="gen-audio-ec">
+          <option value="L">L (約20%冗長 · 長時間)</option>
+          <option value="M" selected>M (約34%冗長 · 推奨)</option>
+          <option value="Q">Q (約46%冗長 · 高耐性)</option>
+          <option value="H">H (約56%冗長 · 最高耐性)</option>
         </select>
       </div>
     </div>
@@ -141,23 +208,50 @@ const scanFileInput = document.querySelector<HTMLInputElement>("#scan-file-input
 const scanStatus = document.querySelector<HTMLDivElement>("#scan-status")!;
 const resultCard = document.querySelector<HTMLDivElement>("#result-card")!;
 const resultMeta = document.querySelector<HTMLSpanElement>("#result-meta")!;
+const scanAudioPlayerEl = document.querySelector<HTMLDivElement>("#scan-audio-player")!;
+const btnScanAudioPlay = document.querySelector<HTMLButtonElement>("#btn-scan-audio-play")!;
+const scanAudioProgress = document.querySelector<HTMLDivElement>("#scan-audio-progress")!;
+const scanAudioTime = document.querySelector<HTMLSpanElement>("#scan-audio-time")!;
+const scanAudioStats = document.querySelector<HTMLSpanElement>("#scan-audio-stats")!;
 const resultBody = document.querySelector<HTMLPreElement>("#result-body")!;
 const btnOpenUrl = document.querySelector<HTMLAnchorElement>("#btn-open-url")!;
 const btnCopy = document.querySelector<HTMLButtonElement>("#btn-copy")!;
 const btnSaveBin = document.querySelector<HTMLButtonElement>("#btn-save-bin")!;
 const btnResume = document.querySelector<HTMLButtonElement>("#btn-resume")!;
 
+const genModeButtons = document.querySelectorAll<HTMLButtonElement>(".mode-btn");
+const genDataField = document.querySelector<HTMLDivElement>("#gen-data-field")!;
+const genDataFileRow = document.querySelector<HTMLDivElement>("#gen-data-file-row")!;
+const genDataOptions = document.querySelector<HTMLDivElement>("#gen-data-options")!;
 const genText = document.querySelector<HTMLTextAreaElement>("#gen-text")!;
 const genFileInput = document.querySelector<HTMLInputElement>("#gen-file-input")!;
 const btnClearFile = document.querySelector<HTMLButtonElement>("#btn-clear-file")!;
 const genEc = document.querySelector<HTMLSelectElement>("#gen-ec")!;
 const genCompress = document.querySelector<HTMLSelectElement>("#gen-compress")!;
+
+const genAudioControls = document.querySelector<HTMLDivElement>("#gen-audio-controls")!;
+const btnMicRecord = document.querySelector<HTMLButtonElement>("#btn-mic-record")!;
+const genAudioFile = document.querySelector<HTMLInputElement>("#gen-audio-file")!;
+const btnClearAudio = document.querySelector<HTMLButtonElement>("#btn-clear-audio")!;
+const genAudioPreview = document.querySelector<HTMLDivElement>("#gen-audio-preview")!;
+const btnGenAudioPlay = document.querySelector<HTMLButtonElement>("#btn-gen-audio-play")!;
+const genAudioProgress = document.querySelector<HTMLDivElement>("#gen-audio-progress")!;
+const genAudioTime = document.querySelector<HTMLSpanElement>("#gen-audio-time")!;
+const genAudioSummary = document.querySelector<HTMLSpanElement>("#gen-audio-summary")!;
+const genAudioOptions = document.querySelector<HTMLDivElement>("#gen-audio-options")!;
+const genAudioProfile = document.querySelector<HTMLSelectElement>("#gen-audio-profile")!;
+const genAudioEc = document.querySelector<HTMLSelectElement>("#gen-audio-ec")!;
+
 const genStatus = document.querySelector<HTMLDivElement>("#gen-status")!;
 const previewBox = document.querySelector<HTMLDivElement>("#preview-box")!;
 const qrPreview = document.querySelector<HTMLCanvasElement>("#qr-preview")!;
 const genPlaceholder = document.querySelector<HTMLSpanElement>("#gen-placeholder")!;
 const genMeta = document.querySelector<HTMLSpanElement>("#gen-meta")!;
 const btnDownloadPng = document.querySelector<HTMLButtonElement>("#btn-download-png")!;
+
+const scanPcmPlayer = new PcmPlayer();
+const genPcmPlayer = new PcmPlayer();
+const micRecorder = new MicAudioRecorder();
 
 if (!window.isSecureContext) {
   httpsBanner.classList.remove("hidden");
@@ -180,6 +274,15 @@ for (const btn of tabButtons) {
     panelGenerate.classList.toggle("active", tab === "generate");
     if (tab !== "scan") {
       stopCamera();
+      stopScanAudioPlayback();
+    }
+    if (tab !== "generate") {
+      stopGenAudioPlayback();
+      if (micRecorder.isRecording()) {
+        micRecorder.abort();
+        btnMicRecord.classList.remove("btn-recording");
+        btnMicRecord.textContent = "録音開始";
+      }
     }
   });
 }
@@ -437,9 +540,49 @@ function downloadDecodeResult(res: DecodeResult): string {
   return filename;
 }
 
+function stopScanAudioPlayback(): void {
+  scanPcmPlayer.stop();
+  btnScanAudioPlay.textContent = "▶ 再生";
+  scanAudioProgress.style.width = "0%";
+  if (lastDecodeResult?.audio) {
+    scanAudioTime.textContent = `0:00 / ${formatAudioTime(lastDecodeResult.audio.durationSec)}`;
+  }
+}
+
 function showResult(res: DecodeResult): void {
+  stopScanAudioPlayback();
   lastDecodeResult = res;
   const safeExt = sanitizeDownloadExtension(res.extension);
+
+  if (res.audio) {
+    const a = res.audio;
+    resultMeta.textContent = `V${res.version} · EC:${res.ecLevel} · 音声 ${a.durationSec.toFixed(2)}s (${a.profile})`;
+    resultBody.classList.add("hidden");
+    btnOpenUrl.classList.add("hidden");
+    btnCopy.classList.add("hidden");
+    scanAudioPlayerEl.classList.remove("hidden");
+    btnScanAudioPlay.textContent = "▶ 再生";
+    scanAudioProgress.style.width = "0%";
+    scanAudioTime.textContent = `0:00 / ${formatAudioTime(a.durationSec)}`;
+    const plcNote =
+      a.plcFrames > 0 || a.failedRsBlocks > 0
+        ? ` · PLC ${a.plcFrames}/${a.totalFrames} (RS欠損 ${a.failedRsBlocks}/${a.totalRsBlocks})`
+        : ` · ${a.totalFrames}フレーム完全復号`;
+    scanAudioStats.textContent = `${a.sampleRate}Hz · ${a.bitsPerSample}bit${plcNote}`;
+    btnSaveBin.textContent = "WAV を保存";
+    resultCard.classList.remove("hidden");
+    btnResume.classList.toggle("hidden", !mediaStream);
+    setScanStatus("音声ColorQRを読み取りました（「再生」を押すと再生します）");
+    if (navigator.vibrate) {
+      navigator.vibrate(40);
+    }
+    return;
+  }
+
+  scanAudioPlayerEl.classList.add("hidden");
+  resultBody.classList.remove("hidden");
+  btnCopy.classList.remove("hidden");
+
   const extBadge = safeExt !== null ? ` · .${safeExt}` : "";
   resultMeta.textContent = `V${res.version} · EC:${res.ecLevel} · ${res.data.length}B${extBadge}`;
   if (res.text !== null) {
@@ -703,12 +846,42 @@ btnZoom.addEventListener("click", async () => {
 });
 
 btnResume.addEventListener("click", () => {
+  stopScanAudioPlayback();
   scanningPaused = false;
   lastQuad = null;
   lastHintQuad = null;
   autoZoom?.reset(performance.now(), currentZoom);
   resultCard.classList.add("hidden");
   setScanStatus("ColorQRコードを枠内に映してください");
+});
+
+btnScanAudioPlay.addEventListener("click", async () => {
+  const audio = lastDecodeResult?.audio;
+  if (!audio) return;
+  if (scanPcmPlayer.isPlaying()) {
+    stopScanAudioPlayback();
+    return;
+  }
+  btnScanAudioPlay.textContent = "■ 停止";
+  try {
+    await scanPcmPlayer.play(audio.pcm16, audio.sampleRate, {
+      onProgress: (elapsed, total) => {
+        const pct = total > 0 ? Math.min(100, (elapsed / total) * 100) : 0;
+        scanAudioProgress.style.width = `${pct.toFixed(1)}%`;
+        scanAudioTime.textContent = `${formatAudioTime(elapsed)} / ${formatAudioTime(total)}`;
+      },
+      onEnded: () => {
+        btnScanAudioPlay.textContent = "▶ 再生";
+        scanAudioProgress.style.width = "100%";
+      },
+    });
+  } catch (err) {
+    stopScanAudioPlayback();
+    setScanStatus(
+      `音声再生エラー: ${err instanceof Error ? err.message : String(err)}`,
+      true,
+    );
+  }
 });
 
 btnCopy.addEventListener("click", async () => {
@@ -770,8 +943,15 @@ scanFileInput.addEventListener("change", async () => {
 // ---------------------------------------------------------------------------
 // Generator
 // ---------------------------------------------------------------------------
+let genMode: "data" | "audio" = "data";
 let customFileBytes: Uint8Array | null = null;
 let customFileExtension: string | null = null;
+let genAudioData: {
+  readonly pcm16: Int16Array;
+  readonly sampleRate: number;
+  readonly durationSec: number;
+  readonly label: string;
+} | null = null;
 let genTimer = 0;
 let lastGeneratedPngData: {
   readonly rgba: Uint8ClampedArray;
@@ -779,12 +959,106 @@ let lastGeneratedPngData: {
   readonly height: number;
 } | null = null;
 
-async function updateGenerator(): Promise<void> {
-  const ecLevel = genEc.value as ECLevel;
-  const compress = genCompress.value as CompressMode;
+function stopGenAudioPlayback(): void {
+  genPcmPlayer.stop();
+  btnGenAudioPlay.textContent = "▶ 音声を確認再生";
+  genAudioProgress.style.width = "0%";
+  if (genAudioData) {
+    genAudioTime.textContent = `0:00 / ${formatAudioTime(genAudioData.durationSec)}`;
+  }
+}
 
+function applyGenModeVisibility(): void {
+  const isAudio = genMode === "audio";
+  for (const b of genModeButtons) {
+    b.classList.toggle("active", b.dataset.genMode === genMode);
+  }
+  genDataField.classList.toggle("hidden", isAudio);
+  genDataFileRow.classList.toggle("hidden", isAudio);
+  genDataOptions.classList.toggle("hidden", isAudio);
+  genAudioControls.classList.toggle("hidden", !isAudio);
+  genAudioOptions.classList.toggle("hidden", !isAudio);
+  genAudioPreview.classList.toggle("hidden", !isAudio || genAudioData === null);
+}
+
+for (const btn of genModeButtons) {
+  btn.addEventListener("click", () => {
+    const mode = btn.dataset.genMode as "data" | "audio";
+    if (mode === genMode) return;
+    stopGenAudioPlayback();
+    genMode = mode;
+    applyGenModeVisibility();
+    void updateGenerator();
+  });
+}
+
+async function updateGenerator(): Promise<void> {
   genStatus.textContent = "";
   genStatus.classList.remove("error");
+
+  if (genMode === "audio") {
+    if (genAudioData === null) {
+      lastGeneratedPngData = null;
+      btnDownloadPng.disabled = true;
+      genMeta.textContent = "";
+      previewBox.classList.add("is-empty");
+      qrPreview.classList.add("hidden");
+      genPlaceholder.textContent = "マイクで録音するか、音声ファイルを選択すると浮動小数ColorQRが生成されます";
+      genPlaceholder.classList.remove("hidden");
+      genAudioPreview.classList.add("hidden");
+      btnClearAudio.classList.add("hidden");
+      return;
+    }
+
+    genAudioPreview.classList.remove("hidden");
+    btnClearAudio.classList.remove("hidden");
+    genAudioSummary.textContent = genAudioData.label;
+    if (!genPcmPlayer.isPlaying()) {
+      genAudioTime.textContent = `0:00 / ${formatAudioTime(genAudioData.durationSec)}`;
+    }
+
+    const ecLevel = genAudioEc.value as ECLevel;
+    const profile = genAudioProfile.value as AudioProfile;
+
+    try {
+      const matrix = encodeAudioMatrix(genAudioData.pcm16, genAudioData.sampleRate, {
+        ecLevel,
+        profile,
+      });
+      const moduleSize = matrix.size > 90 ? 6 : 10;
+      const rendered = matrixToRgba(matrix, moduleSize, 4);
+      lastGeneratedPngData = rendered;
+
+      qrPreview.width = rendered.width;
+      qrPreview.height = rendered.height;
+      const ctx = qrPreview.getContext("2d")!;
+      const imgData = new ImageData(
+        new Uint8ClampedArray(rendered.rgba),
+        rendered.width,
+        rendered.height,
+      );
+      ctx.putImageData(imgData, 0, 0);
+
+      previewBox.classList.remove("is-empty");
+      qrPreview.classList.remove("hidden");
+      genPlaceholder.classList.add("hidden");
+      genMeta.textContent = `V${matrix.version} · ${matrix.size}×${matrix.size} · EC:${matrix.ecLevel} · 音声(${profile}) ${genAudioData.durationSec.toFixed(2)}s`;
+      btnDownloadPng.disabled = false;
+    } catch (err) {
+      lastGeneratedPngData = null;
+      btnDownloadPng.disabled = true;
+      previewBox.classList.add("is-empty");
+      qrPreview.classList.add("hidden");
+      genPlaceholder.classList.add("hidden");
+      genMeta.textContent = "生成エラー";
+      genStatus.textContent = err instanceof Error ? err.message : String(err);
+      genStatus.classList.add("error");
+    }
+    return;
+  }
+
+  const ecLevel = genEc.value as ECLevel;
+  const compress = genCompress.value as CompressMode;
 
   if (customFileBytes === null && genText.value.length === 0) {
     lastGeneratedPngData = null;
@@ -792,6 +1066,7 @@ async function updateGenerator(): Promise<void> {
     genMeta.textContent = "";
     previewBox.classList.add("is-empty");
     qrPreview.classList.add("hidden");
+    genPlaceholder.textContent = "テキストを入力またはファイルを選択すると生成されます";
     genPlaceholder.classList.remove("hidden");
     return;
   }
@@ -851,6 +1126,99 @@ genText.addEventListener("input", () => {
 });
 genEc.addEventListener("change", () => void updateGenerator());
 genCompress.addEventListener("change", () => void updateGenerator());
+genAudioProfile.addEventListener("change", () => void updateGenerator());
+genAudioEc.addEventListener("change", () => void updateGenerator());
+
+btnMicRecord.addEventListener("click", async () => {
+  if (micRecorder.isRecording()) {
+    btnMicRecord.disabled = true;
+    btnMicRecord.classList.remove("btn-recording");
+    btnMicRecord.textContent = "音声処理中...";
+    try {
+      const rec = await micRecorder.stop();
+      genAudioData = {
+        ...rec,
+        label: `録音 ${rec.durationSec.toFixed(2)}s`,
+      };
+      void updateGenerator();
+    } catch (err) {
+      genStatus.textContent = `録音エラー: ${err instanceof Error ? err.message : String(err)}`;
+      genStatus.classList.add("error");
+    } finally {
+      btnMicRecord.disabled = false;
+      btnMicRecord.textContent = "録音開始";
+    }
+    return;
+  }
+
+  stopGenAudioPlayback();
+  genStatus.textContent = "";
+  genStatus.classList.remove("error");
+  try {
+    await micRecorder.start((elapsed) => {
+      btnMicRecord.textContent = `■ 録音停止 (${elapsed.toFixed(1)}s)`;
+    });
+    btnMicRecord.classList.add("btn-recording");
+    btnMicRecord.textContent = "■ 録音停止 (0.0s)";
+  } catch (err) {
+    btnMicRecord.classList.remove("btn-recording");
+    btnMicRecord.textContent = "録音開始";
+    genStatus.textContent = `マイク起動エラー: ${err instanceof Error ? err.message : String(err)}`;
+    genStatus.classList.add("error");
+  }
+});
+
+genAudioFile.addEventListener("change", async () => {
+  const file = genAudioFile.files?.[0];
+  genAudioFile.value = "";
+  if (!file) return;
+  stopGenAudioPlayback();
+  genStatus.textContent = "音声ファイルをデコード中...";
+  genStatus.classList.remove("error");
+  try {
+    const decoded = await decodeAudioBlobToPcm16(file);
+    genAudioData = {
+      ...decoded,
+      label: `${file.name} (${decoded.durationSec.toFixed(2)}s)`,
+    };
+    void updateGenerator();
+  } catch (err) {
+    genStatus.textContent = `音声読み込みエラー: ${err instanceof Error ? err.message : String(err)}`;
+    genStatus.classList.add("error");
+  }
+});
+
+btnClearAudio.addEventListener("click", () => {
+  stopGenAudioPlayback();
+  genAudioData = null;
+  void updateGenerator();
+});
+
+btnGenAudioPlay.addEventListener("click", async () => {
+  if (!genAudioData) return;
+  if (genPcmPlayer.isPlaying()) {
+    stopGenAudioPlayback();
+    return;
+  }
+  btnGenAudioPlay.textContent = "■ 停止";
+  try {
+    await genPcmPlayer.play(genAudioData.pcm16, genAudioData.sampleRate, {
+      onProgress: (elapsed, total) => {
+        const pct = total > 0 ? Math.min(100, (elapsed / total) * 100) : 0;
+        genAudioProgress.style.width = `${pct.toFixed(1)}%`;
+        genAudioTime.textContent = `${formatAudioTime(elapsed)} / ${formatAudioTime(total)}`;
+      },
+      onEnded: () => {
+        btnGenAudioPlay.textContent = "▶ 音声を確認再生";
+        genAudioProgress.style.width = "100%";
+      },
+    });
+  } catch (err) {
+    stopGenAudioPlayback();
+    genStatus.textContent = `音声再生エラー: ${err instanceof Error ? err.message : String(err)}`;
+    genStatus.classList.add("error");
+  }
+});
 
 genFileInput.addEventListener("change", async () => {
   const file = genFileInput.files?.[0];
@@ -881,10 +1249,11 @@ btnDownloadPng.addEventListener("click", () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "colorqr.png";
+    a.download = genMode === "audio" ? "colorqr-audio.png" : "colorqr.png";
     a.click();
     URL.revokeObjectURL(url);
   }, "image/png");
 });
 
+applyGenModeVisibility();
 void updateGenerator();

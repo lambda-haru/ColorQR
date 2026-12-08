@@ -3,9 +3,13 @@
 from colorqr.calibration import classify_rgb_grid, extract_finder_palettes
 from colorqr.codec import (
     capacity_info,
+    decode_audio_matrix,
+    decode_audio_rgb_grid,
     decode_image,
     decode_matrix,
     decode_rgb_grid,
+    encode_audio_matrix,
+    encode_audio_to_png,
     encode_matrix,
     encode_to_png,
 )
@@ -18,6 +22,8 @@ from colorqr.compare import (
 )
 from colorqr.image_io import image_to_rgb_grid, render_png
 from colorqr.types import (
+    AudioDecodeInfo,
+    AudioProfile,
     CapacityError,
     ColorQRError,
     ColorQRMatrix,
@@ -31,6 +37,8 @@ from colorqr.types import (
 )
 
 __all__ = [
+    "AudioDecodeInfo",
+    "AudioProfile",
     "CapacityError",
     "ColorQRError",
     "ColorQRMatrix",
@@ -47,9 +55,13 @@ __all__ = [
     "capacity_info",
     "classify_rgb_grid",
     "compare_qr",
+    "decode_audio_matrix",
+    "decode_audio_rgb_grid",
     "decode_image",
     "decode_matrix",
     "decode_rgb_grid",
+    "encode_audio_matrix",
+    "encode_audio_to_png",
     "encode_matrix",
     "encode_standard_qr",
     "encode_to_png",
