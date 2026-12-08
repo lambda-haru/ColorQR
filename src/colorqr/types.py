@@ -47,11 +47,11 @@ class ECLevel(str, Enum):
 
 
 class AudioProfile(str, Enum):
-    """Preset bitrate/bandwidth profiles for continuous float Audio ColorQR."""
+    """Preset sample-rate bandwidth profiles for Continuous 1px Column Audio ColorQR."""
 
-    LONG = "long"          # 6000 Hz, 2-bit ADPCM (~12.6 kbps)
-    BALANCED = "balanced"  # 6000 Hz, 3-bit ADPCM (~18.6 kbps)
-    CLEAR = "clear"        # 8000 Hz, 4-bit ADPCM (~32.8 kbps)
+    LONG = "long"          # 4000 Hz continuous time-interleaved RGB
+    BALANCED = "balanced"  # 6000 Hz continuous time-interleaved RGB
+    CLEAR = "clear"        # 8000 Hz continuous time-interleaved RGB
 
     @classmethod
     def parse(cls, value: str | AudioProfile) -> AudioProfile:
@@ -105,6 +105,8 @@ class ColorQRMatrix:
     cmy: NDArray[np.uint8]
     is_audio: bool = False
     rgb_float: NDArray[np.float32] | None = None
+    audio_pixels: NDArray[np.float32] | None = None
+    audio_sub_px: int = 10
 
     @property
     def size(self) -> int:
@@ -120,18 +122,16 @@ class ColorQRMatrix:
 
 @dataclass(frozen=True)
 class AudioDecodeInfo:
-    """Decoded audio metadata, waveform samples, and RS/PLC recovery statistics."""
+    """Decoded audio metadata and waveform samples for Continuous Column Audio ColorQR."""
 
     sample_rate: int
-    bits_per_sample: int
     profile: AudioProfile
     pcm16: NDArray[np.int16]
     duration_sec: float
-    total_frames: int
-    plc_frames: int
-    failed_rs_blocks: int
-    total_rs_blocks: int
-    audio_data_bytes: int
+    sub_px: int
+    total_samples: int
+    peak_pcm16: int
+    header_corrected_errors: int
 
 
 @dataclass(frozen=True)

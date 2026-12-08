@@ -1,14 +1,14 @@
-"""Multi-level continuous floating-point calibration and 6-bit Gray quantization."""
+"""Continuous floating-point spatial + crosstalk + multi-knot gamma calibration."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
 from colorqr.spec import (
-    AUDIO_CHANNEL_LEVELS,
-    AUDIO_PILOT_FLOAT_RGB,
     MIN_AUDIO_VERSION,
+    alignment_centers,
     audio_pilot_coords,
     version_from_size,
 )
@@ -22,21 +22,42 @@ _INNER_WHITE_OFFSETS: tuple[tuple[int, int], ...] = tuple(
     if not (2 <= dr <= 4 and 2 <= dc <= 4)
 )
 
-# Pilot color index groups matching AUDIO_PILOT_FLOAT_RGB (0..15)
-# Pure G ramp indices for levels 0..7
-_PILOT_G_PURE_IDX: tuple[int, ...] = (0, 1, 2, 3, 7, 6, 5, 4)
-# R level pilot indices: 0 -> [0, 4, 14], 1/3 -> [8, 10, 11], 2/3 -> [9, 12], 1 -> [13, 15]
-_PILOT_R_GROUPS: tuple[tuple[int, ...], ...] = (
-    (0, 4, 14),
-    (8, 10, 11),
-    (9, 12),
-    (13, 15),
-)
-# B level pilot indices: 0 -> [0..7, 10..13], 1 -> [8, 9, 14, 15]
-_PILOT_B_GROUPS: tuple[tuple[int, ...], ...] = (
-    (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13),
-    (8, 9, 14, 15),
-)
+# Canonical knots & matching pilot indices in AUDIO_PILOT_FLOAT_RGB:
+# R: (0, 1/3, 0.5, 2/3, 1.0) -> pilots (0, 11, 14, 12, 13)
+# G: (0, 1/7..1.0)           -> pilots (0, 1, 2, 3, 7, 6, 5, 4)
+# B: (0, 1/3, 0.5, 2/3, 1.0) -> pilots (0, 8, 14, 9, 10)
+_R_PILOT_IDX: tuple[int, ...] = (0, 11, 14, 12, 13)
+_R_CANONICAL: tuple[float, ...] = (0.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0)
+
+_G_PILOT_IDX: tuple[int, ...] = (0, 1, 2, 3, 7, 6, 5, 4)
+_G_CANONICAL: tuple[float, ...] = tuple(i / 7.0 for i in range(8))
+
+_B_PILOT_IDX: tuple[int, ...] = (0, 8, 14, 9, 10)
+_B_CANONICAL: tuple[float, ...] = (0.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0)
+
+
+@dataclass(frozen=True)
+class AudioCalibrationModel:
+    """Calibrated affine/bilinear corner illumination, 3x3 unmixing, and inverse gamma LUTs."""
+
+    size: int
+    version: int
+    w_tl: NDArray[np.float64]
+    k_tl: NDArray[np.float64]
+    w_tr: NDArray[np.float64]
+    k_tr: NDArray[np.float64]
+    w_bl: NDArray[np.float64]
+    k_bl: NDArray[np.float64]
+    w_br: NDArray[np.float64]
+    k_br: NDArray[np.float64]
+    use_br_alignment: bool
+    inv_m: NDArray[np.float64]
+    k_off: NDArray[np.float64]
+    r_emp: NDArray[np.float64]
+    g_emp: NDArray[np.float64]
+    b_emp: NDArray[np.float64]
+    psf_alpha: float
+    is_degraded: bool
 
 
 def _finder_white_black(
@@ -104,136 +125,98 @@ def binarize_grid_with_corners(arr: NDArray[np.float64]) -> NDArray[np.uint8]:
     return (arr < mid).astype(np.uint8)
 
 
-def _normalize_with_corners(
-    arr: NDArray[np.float64],
-    *,
-    use_br_alignment: bool = True,
+def _normalize_at_coords(
+    samples: NDArray[np.float64],
+    r_coords: NDArray[np.float64],
+    c_coords: NDArray[np.float64],
+    n: int,
+    w_tl: NDArray[np.float64],
+    k_tl: NDArray[np.float64],
+    w_tr: NDArray[np.float64],
+    k_tr: NDArray[np.float64],
+    w_bl: NDArray[np.float64],
+    k_bl: NDArray[np.float64],
+    w_br: NDArray[np.float64],
+    k_br: NDArray[np.float64],
+    use_br_alignment: bool,
 ) -> NDArray[np.float64]:
-    (w_tl, k_tl), (w_tr, k_tr), (w_bl, k_bl) = measure_corner_white_black(arr)
-    n = arr.shape[0]
     span = float(n - 7)
-    r_idx = np.arange(n, dtype=np.float64)[:, None]
-    c_idx = np.arange(n, dtype=np.float64)[None, :]
-    u = (c_idx - 3.0) / span
-    v = (r_idx - 3.0) / span
-
-    used_bilinear = False
-    if use_br_alignment and n >= 25:
-        w_br_raw, k_br_raw = _alignment_white_black(arr, n - 7, n - 7)
-        tl_span = float(np.min(w_tl - k_tl))
-        br_span = float(np.min(w_br_raw - k_br_raw))
-        if tl_span > 1.0 and br_span > 0.35 * tl_span:
-            # Map alignment center (n - 6.5) onto affineBR corner (n - 3.5)
-            # Estimate BR endpoint slightly extrapolated from (n-7, n-7) -> (n-3.5) vs (n-6.5)
-            # Alignment center is at u_a = v_a = (n - 6.5 - 3.0) / span = (n - 9.5) / span
-            u_a = (n - 9.5) / span
-            w_aff_a = w_tl + u_a * (w_tr - w_tl) + u_a * (w_bl - w_tl)
-            k_aff_a = k_tl + u_a * (k_tr - k_tl) + u_a * (k_bl - k_tl)
-            scale_a = 1.0 / max(0.2, u_a * u_a)
-            w_br = w_tr + w_bl - w_tl + (w_br_raw - w_aff_a) * scale_a
-            k_br = k_tr + k_bl - k_tl + (k_br_raw - k_aff_a) * scale_a
-
-            u0 = 1.0 - u
-            v0 = 1.0 - v
-            w_grid = (
-                (u0 * v0)[:, :, None] * w_tl[None, None, :]
-                + (u * v0)[:, :, None] * w_tr[None, None, :]
-                + (u0 * v)[:, :, None] * w_bl[None, None, :]
-                + (u * v)[:, :, None] * w_br[None, None, :]
-            )
-            k_grid = (
-                (u0 * v0)[:, :, None] * k_tl[None, None, :]
-                + (u * v0)[:, :, None] * k_tr[None, None, :]
-                + (u0 * v)[:, :, None] * k_bl[None, None, :]
-                + (u * v)[:, :, None] * k_br[None, None, :]
-            )
-            used_bilinear = True
-
-    if not used_bilinear:
-        w_grid = (
-            w_tl[None, None, :]
-            + u[:, :, None] * (w_tr - w_tl)[None, None, :]
-            + v[:, :, None] * (w_bl - w_tl)[None, None, :]
+    u = (c_coords - 3.0) / span
+    v = (r_coords - 3.0) / span
+    if use_br_alignment:
+        uc = np.clip(u, 0.0, 1.2)
+        vc = np.clip(v, 0.0, 1.2)
+        om_u = 1.0 - uc
+        om_v = 1.0 - vc
+        w_local = (
+            (om_u * om_v)[:, None] * w_tl[None, :]
+            + (uc * om_v)[:, None] * w_tr[None, :]
+            + (om_u * vc)[:, None] * w_bl[None, :]
+            + (uc * vc)[:, None] * w_br[None, :]
         )
-        k_grid = (
-            k_tl[None, None, :]
-            + u[:, :, None] * (k_tr - k_tl)[None, None, :]
-            + v[:, :, None] * (k_bl - k_tl)[None, None, :]
+        k_local = (
+            (om_u * om_v)[:, None] * k_tl[None, :]
+            + (uc * om_v)[:, None] * k_tr[None, :]
+            + (om_u * vc)[:, None] * k_bl[None, :]
+            + (uc * vc)[:, None] * k_br[None, :]
         )
-
-    span_grid = w_grid - k_grid
-    safe_span = np.where(np.abs(span_grid) > 1e-3, span_grid, 1.0)
-    return (arr - k_grid) / safe_span
+    else:
+        w_local = (
+            w_tl[None, :]
+            + u[:, None] * (w_tr - w_tl)[None, :]
+            + v[:, None] * (w_bl - w_tl)[None, :]
+        )
+        k_local = (
+            k_tl[None, :]
+            + u[:, None] * (k_tr - k_tl)[None, :]
+            + v[:, None] * (k_bl - k_tl)[None, :]
+        )
+    span_local = w_local - k_local
+    safe_span = np.where(np.abs(span_local) > 1e-3, span_local, 1.0)
+    return (samples - k_local) / safe_span
 
 
 def _estimate_psf_alpha(norm: NDArray[np.float64]) -> float:
     n = norm.shape[0]
-    hi = min(n - 8, 22)
-    if hi <= 9:
+    diffs: list[float] = []
+    for k in range(8, n - 8):
+        val_r = float(np.mean(norm[6, k]))
+        exp_r = 0.0 if (k & 1) == 0 else 1.0
+        diffs.append(exp_r - val_r if exp_r > 0.5 else val_r - exp_r)
+        val_c = float(np.mean(norm[k, 6]))
+        diffs.append(exp_r - val_c if exp_r > 0.5 else val_c - exp_r)
+    if not diffs:
         return 0.0
-    dark_vals = []
-    light_vals = []
-    for i in range(8, hi):
-        v_h = float(np.mean(norm[6, i]))
-        v_v = float(np.mean(norm[i, 6]))
-        if (i & 1) == 0:
-            dark_vals.extend((v_h, v_v))
-        else:
-            light_vals.extend((v_h, v_v))
-    swing = float(np.mean(light_vals) - np.mean(dark_vals))
-    if swing >= 0.94:
-        return 0.0
-    return float(max(0.0, min(0.24, (0.98 - swing) * 0.42)))
-
-
-def _apply_deblur(norm: NDArray[np.float64], alpha: float) -> NDArray[np.float64]:
-    if alpha <= 0.02:
-        return norm
-    padded = np.pad(norm, ((1, 1), (1, 1), (0, 0)), mode="edge")
-    mean4 = 0.25 * (
-        padded[:-2, 1:-1, :]
-        + padded[2:, 1:-1, :]
-        + padded[1:-1, :-2, :]
-        + padded[1:-1, 2:, :]
-    )
-    return norm + alpha * (norm - mean4)
-
-
-def _extract_averaged_pilots(norm: NDArray[np.float64], version: int) -> NDArray[np.float64]:
-    tl, tr, bl = audio_pilot_coords(version)
-    accum = np.zeros((16, 3), dtype=np.float64)
-    for corner in (tl, tr, bl):
-        for idx, (r, c) in enumerate(corner):
-            accum[idx] += norm[r, c]
-    return accum / 3.0
+    med_att = max(0.0, min(0.38, float(np.median(diffs))))
+    return float(med_att / 2.0)
 
 
 def _solve_crosstalk_unmix(
     pilots: NDArray[np.float64],
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Compute (inv_M, offset_k) from pure Black/Red/Green/Blue pilots."""
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float]:
+    """Compute (inv_M, offset_k, offdiag_strength) from pure Black/Red/Green/Blue pilots."""
     k = pilots[0]
     v_r = pilots[13] - k
     v_g = pilots[4] - k
-    v_b = pilots[14] - k
+    v_b = pilots[10] - k
     m = np.column_stack([v_r, v_g, v_b])
     det = float(np.linalg.det(m))
     if abs(det) < 0.05:
-        return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+        return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64), 0.0
     try:
         cond = float(np.linalg.cond(m))
         if cond > 12.0 or not np.isfinite(cond):
-            return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+            return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64), 0.0
         inv_m = np.linalg.inv(m)
     except np.linalg.LinAlgError:
-        return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
-    return inv_m, k
+        return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64), 0.0
+    offdiag = float(np.max(np.abs(m - np.eye(3, dtype=np.float64))))
+    return inv_m, k, offdiag
 
 
 def _enforce_monotone_centroids(
-    vals: list[float], canonical: list[float]
+    vals: list[float], canonical: tuple[float, ...]
 ) -> NDArray[np.float64]:
-    """Ensure empirical centroids remain strictly increasing while preserving display gamma."""
     k = len(canonical)
     out = list(vals)
     if out[-1] - out[0] < 0.20:
@@ -246,33 +229,12 @@ def _enforce_monotone_centroids(
     return np.array(out, dtype=np.float64)
 
 
-def _fit_pilot_luts(
-    unmixed_pilots: NDArray[np.float64],
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    r_raw = [
-        float(np.mean([unmixed_pilots[idx, 0] for idx in grp]))
-        for grp in _PILOT_R_GROUPS
-    ]
-    g_raw = [float(unmixed_pilots[idx, 1]) for idx in _PILOT_G_PURE_IDX]
-    b_raw = [
-        float(np.mean([unmixed_pilots[idx, 2] for idx in grp]))
-        for grp in _PILOT_B_GROUPS
-    ]
-
-    r_lut = _enforce_monotone_centroids(r_raw, [i / 3.0 for i in range(4)])
-    g_lut = _enforce_monotone_centroids(g_raw, [i / 7.0 for i in range(8)])
-    b_lut = _enforce_monotone_centroids(b_raw, [0.0, 1.0])
-    return r_lut, g_lut, b_lut
-
-
-def calibrate_rgb_grid_to_audio_levels(
+def fit_audio_calibration_model(
     rgb_grid: NDArray[np.floating] | NDArray[np.integer],
     *,
-    deblur: bool = True,
     use_br_alignment: bool = True,
-    use_pilot_lut: bool = True,
-) -> NDArray[np.uint8]:
-    """Calibrate an (N, N, 3) RGB grid into quantized (N, N, 3) integer levels."""
+) -> AudioCalibrationModel:
+    """Fit full corner illumination + 3x3 crosstalk + continuous inverse LUTs from coarse grid."""
     arr = np.asarray(rgb_grid, dtype=np.float64)
     if arr.ndim != 3 or arr.shape[0] != arr.shape[1] or arr.shape[2] != 3:
         raise DecodeError(f"Expected square (N, N, 3) RGB grid, got shape {arr.shape}")
@@ -286,24 +248,138 @@ def calibrate_rgb_grid_to_audio_levels(
             f"Audio ColorQR requires version >= {MIN_AUDIO_VERSION}, got V{version}"
         )
 
-    norm = _normalize_with_corners(arr, use_br_alignment=use_br_alignment)
-    if deblur:
-        alpha = _estimate_psf_alpha(norm)
-        norm = _apply_deblur(norm, alpha)
+    (w_tl, k_tl), (w_tr, k_tr), (w_bl, k_bl) = measure_corner_white_black(arr)
+    w_br = w_tr + w_bl - w_tl
+    k_br = k_tr + k_bl - k_tl
 
-    if use_pilot_lut:
-        pilots = _extract_averaged_pilots(norm, version)
-        inv_m, k_off = _solve_crosstalk_unmix(pilots)
-        unmixed_pilots = (pilots - k_off[None, :]) @ inv_m.T
-        r_lut, g_lut, b_lut = _fit_pilot_luts(unmixed_pilots)
-        unmixed = (norm - k_off[None, None, :]) @ inv_m.T
-    else:
-        unmixed = norm
-        r_lut = np.array([i / 3.0 for i in range(4)], dtype=np.float64)
-        g_lut = np.array([i / 7.0 for i in range(8)], dtype=np.float64)
-        b_lut = np.array([0.0, 1.0], dtype=np.float64)
+    br_ok = False
+    if use_br_alignment:
+        centers = alignment_centers(version)
+        if centers:
+            cr, cc = centers[-1]
+            w_cand, k_cand = _alignment_white_black(arr, cr, cc)
+            avg_span = float(np.mean((w_tl - k_tl) + (w_tr - k_tr) + (w_bl - k_bl)) / 3.0)
+            cand_span = float(np.mean(w_cand - k_cand))
+            if cand_span > 0.35 * avg_span:
+                w_br = w_cand
+                k_br = k_cand
+                br_ok = True
 
-    r_lvl = np.argmin(np.abs(unmixed[:, :, 0:1] - r_lut[None, None, :]), axis=-1)
-    g_lvl = np.argmin(np.abs(unmixed[:, :, 1:2] - g_lut[None, None, :]), axis=-1)
-    b_lvl = np.argmin(np.abs(unmixed[:, :, 2:3] - b_lut[None, None, :]), axis=-1)
-    return np.stack([r_lvl, g_lvl, b_lvl], axis=-1).astype(np.uint8)
+    r_idx, c_idx = np.indices((n, n), dtype=np.float64)
+    norm_flat = _normalize_at_coords(
+        arr.reshape(-1, 3),
+        r_idx.ravel(),
+        c_idx.ravel(),
+        n,
+        w_tl,
+        k_tl,
+        w_tr,
+        k_tr,
+        w_bl,
+        k_bl,
+        w_br,
+        k_br,
+        br_ok,
+    )
+    norm = norm_flat.reshape(n, n, 3)
+    psf_alpha = _estimate_psf_alpha(norm)
+
+    tl_pts, tr_pts, bl_pts = audio_pilot_coords(version)
+    accum = np.zeros((16, 3), dtype=np.float64)
+    for pts in (tl_pts, tr_pts, bl_pts):
+        for idx, (r, c) in enumerate(pts):
+            accum[idx] += norm[r, c]
+    pilots = accum / 3.0
+
+    inv_m, k_off, offdiag = _solve_crosstalk_unmix(pilots)
+    unmixed_pilots = (pilots - k_off[None, :]) @ inv_m.T
+
+    r_emp = _enforce_monotone_centroids(
+        [float(unmixed_pilots[i, 0]) for i in _R_PILOT_IDX], _R_CANONICAL
+    )
+    g_emp = _enforce_monotone_centroids(
+        [float(unmixed_pilots[i, 1]) for i in _G_PILOT_IDX], _G_CANONICAL
+    )
+    b_emp = _enforce_monotone_centroids(
+        [float(unmixed_pilots[i, 2]) for i in _B_PILOT_IDX], _B_CANONICAL
+    )
+
+    corner_spread = float(
+        np.ptp(np.stack([w_tl, w_tr, w_bl, w_br], axis=0), axis=0).max()
+        / max(1e-3, float(np.mean(w_tl - k_tl)))
+    )
+    gamma_dev = max(
+        float(np.max(np.abs(r_emp - np.array(_R_CANONICAL)))),
+        float(np.max(np.abs(g_emp - np.array(_G_CANONICAL)))),
+        float(np.max(np.abs(b_emp - np.array(_B_CANONICAL)))),
+    )
+    is_degraded = (psf_alpha > 0.015) or (corner_spread > 0.03) or (offdiag > 0.03) or (gamma_dev > 0.03)
+
+    return AudioCalibrationModel(
+        size=n,
+        version=version,
+        w_tl=w_tl,
+        k_tl=k_tl,
+        w_tr=w_tr,
+        k_tr=k_tr,
+        w_bl=w_bl,
+        k_bl=k_bl,
+        w_br=w_br,
+        k_br=k_br,
+        use_br_alignment=br_ok,
+        inv_m=inv_m,
+        k_off=k_off,
+        r_emp=r_emp,
+        g_emp=g_emp,
+        b_emp=b_emp,
+        psf_alpha=psf_alpha,
+        is_degraded=is_degraded,
+    )
+
+
+def apply_audio_calibration(
+    samples_rgb: NDArray[np.float64],
+    r_coords: NDArray[np.float64],
+    c_coords: NDArray[np.float64],
+    model: AudioCalibrationModel,
+) -> NDArray[np.float64]:
+    """Calibrate (M, 3) continuous RGB samples using spatial + unmixing + piecewise inverse LUTs."""
+    norm = _normalize_at_coords(
+        samples_rgb,
+        r_coords,
+        c_coords,
+        model.size,
+        model.w_tl,
+        model.k_tl,
+        model.w_tr,
+        model.k_tr,
+        model.w_bl,
+        model.k_bl,
+        model.w_br,
+        model.k_br,
+        model.use_br_alignment,
+    )
+    unmixed = (norm - model.k_off[None, :]) @ model.inv_m.T
+
+    out = np.empty_like(unmixed)
+    out[:, 0] = np.interp(unmixed[:, 0], model.r_emp, _R_CANONICAL)
+    out[:, 1] = np.interp(unmixed[:, 1], model.g_emp, _G_CANONICAL)
+    out[:, 2] = np.interp(unmixed[:, 2], model.b_emp, _B_CANONICAL)
+    return out
+
+
+def calibrate_header_to_cmy_bits(
+    rgb_grid: NDArray[np.float64],
+    header_rows: NDArray[np.intp],
+    header_cols: NDArray[np.intp],
+    model: AudioCalibrationModel,
+) -> NDArray[np.uint8]:
+    """Classify the 80 MCY header modules into (80, 3) CMY bits {0, 1}."""
+    hdr_rgb = rgb_grid[header_rows, header_cols]
+    lin_rgb = apply_audio_calibration(
+        hdr_rgb,
+        header_rows.astype(np.float64),
+        header_cols.astype(np.float64),
+        model,
+    )
+    return (lin_rgb < 0.5).astype(np.uint8)

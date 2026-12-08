@@ -29,7 +29,10 @@ import {
   extractRoiGrayFrame,
 } from "./preprocess.ts";
 import {
-  cleanImageToRgbGrid,
+  cleanImageToRgbGridAndBox,
+  createCleanBoxSubRowSampler,
+  createHomographySubRowSampler,
+  createMeshSubRowSampler,
   sampleRgbGridFromHomography,
   sampleRgbGridFromMesh,
 } from "./sampler.ts";
@@ -371,7 +374,8 @@ async function runDetectionOnGrayFrame(
           avgFullMod,
         );
         try {
-          const result = await decodeRgbGrid(rgbGrid, cand.n);
+          const subSampler = createMeshSubRowSampler(rgba, width, height, cand.mesh, cand.n);
+          const result = await decodeRgbGrid(rgbGrid, cand.n, subSampler);
           const quad: readonly [Point2D, Point2D, Point2D, Point2D] = [
             applyHomography(cand.quadH, 0, 0),
             applyHomography(cand.quadH, cand.n, 0),
@@ -399,7 +403,8 @@ async function runDetectionOnGrayFrame(
           avgFullMod,
         );
         try {
-          const result = await decodeRgbGrid(rgbGrid, cand.n);
+          const subSampler = createHomographySubRowSampler(rgba, width, height, h);
+          const result = await decodeRgbGrid(rgbGrid, cand.n, subSampler);
           const quad: readonly [Point2D, Point2D, Point2D, Point2D] = [
             applyHomography(h, 0, 0),
             applyHomography(h, cand.n, 0),
@@ -551,10 +556,11 @@ export async function scanRgbaFrameWithHint(
   }
 
   // Pass 5: Clean digital PNG fast-path fallback (handles module_size=1..2 or zero quiet zone)
-  const clean = cleanImageToRgbGrid(rgba, width, height);
+  const clean = cleanImageToRgbGridAndBox(rgba, width, height);
   if (clean) {
     try {
-      const result = await decodeRgbGrid(clean.rgbGrid, clean.size);
+      const subSampler = createCleanBoxSubRowSampler(rgba, width, clean.box, clean.size);
+      const result = await decodeRgbGrid(clean.rgbGrid, clean.size, subSampler);
       return {
         output: {
           result,

@@ -110,13 +110,14 @@ def _cmd_encode_audio(args: argparse.Namespace) -> int:
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    sub_px = max(1, min(63, int(args.module_size)))
     matrix = encode_audio_matrix(
         wav_path,
         ec_level=args.ec,
         version=args.version,
         profile=args.profile,
         target_sample_rate=args.rate,
-        bits_per_sample=args.bits,
+        sub_px=sub_px,
     )
     img = render_png(
         matrix,
@@ -128,7 +129,7 @@ def _cmd_encode_audio(args: argparse.Namespace) -> int:
         print(
             f"Encoded Audio -> {out_path} "
             f"(V{matrix.version}-{matrix.ec_level.value}, profile={args.profile}, "
-            f"{matrix.size}x{matrix.size} modules, masks={matrix.masks}, "
+            f"sub_px={matrix.audio_sub_px}, {matrix.size}x{matrix.size} cols, "
             f"image={img.width}x{img.height}px)"
         )
     return 0
@@ -149,9 +150,8 @@ def _cmd_decode(args: argparse.Namespace) -> int:
             a = res.audio
             print(
                 f"<audio: {a.duration_sec:.2f}s, {a.sample_rate}Hz, "
-                f"{a.bits_per_sample}-bit ADPCM ({a.profile.value}), "
-                f"plc={a.plc_frames}/{a.total_frames}, "
-                f"rs_failed={a.failed_rs_blocks}/{a.total_rs_blocks}>"
+                f"1px-strip ({a.profile.value}), sub_px={a.sub_px}, "
+                f"hdr_rs_err={a.header_corrected_errors}>"
             )
         else:
             text = res.text
@@ -169,8 +169,8 @@ def _cmd_decode(args: argparse.Namespace) -> int:
             a = res.audio
             audio_info = (
                 f" audio={a.profile.value} rate={a.sample_rate}hz "
-                f"duration={a.duration_sec:.2f}s plc={a.plc_frames}/{a.total_frames} "
-                f"rs_failed={a.failed_rs_blocks}/{a.total_rs_blocks}"
+                f"duration={a.duration_sec:.2f}s sub_px={a.sub_px} "
+                f"samples={a.total_samples} peak={a.peak_pcm16}"
             )
         print(
             f"[info] version={res.version} ec={res.ec_level.value} "
@@ -327,14 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Audio bitrate/quality preset (default: balanced)",
     )
     p_aud.add_argument("--rate", type=int, default=None, help="Override target sample rate (Hz)")
-    p_aud.add_argument(
-        "--bits",
-        type=int,
-        default=None,
-        choices=[2, 3, 4],
-        help="Override ADPCM bits per sample (2, 3, or 4)",
-    )
-    p_aud.add_argument("--module-size", type=int, default=10, help="Pixels per module (default: 10)")
+    p_aud.add_argument("--module-size", type=int, default=10, help="Pixels per column & strip height (default: 10)")
     p_aud.add_argument("--quiet-zone", type=int, default=4, help="Quiet zone in modules (default: 4)")
     p_aud.add_argument("-q", "--quiet", action="store_true", help="Suppress status output")
     p_aud.set_defaults(func=_cmd_encode_audio)

@@ -3,8 +3,8 @@
 from colorqr.calibration import classify_rgb_grid, extract_finder_palettes
 from colorqr.codec import (
     capacity_info,
+    decode_audio_from_grid_and_box,
     decode_audio_matrix,
-    decode_audio_rgb_grid,
     decode_image,
     decode_matrix,
     decode_rgb_grid,
@@ -55,8 +55,8 @@ __all__ = [
     "capacity_info",
     "classify_rgb_grid",
     "compare_qr",
+    "decode_audio_from_grid_and_box",
     "decode_audio_matrix",
-    "decode_audio_rgb_grid",
     "decode_image",
     "decode_matrix",
     "decode_rgb_grid",

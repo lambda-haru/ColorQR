@@ -24,6 +24,26 @@ def render_png(
         raise ValueError(f"quiet_zone must be >= 0, got {quiet_zone}")
 
     n = matrix.size
+    if matrix.audio_pixels is not None:
+        sub_px = max(1, int(matrix.audio_sub_px))
+        strip_u8 = np.rint(np.clip(matrix.audio_pixels, 0.0, 1.0) * 255.0).astype(np.uint8)
+        if module_size != sub_px:
+            target_h = n * module_size
+            row_idx = np.floor(
+                (np.arange(target_h, dtype=np.float64) + 0.5) * (sub_px / float(module_size))
+            ).astype(np.intp)
+            strip_u8 = strip_u8[np.clip(row_idx, 0, strip_u8.shape[0] - 1)]
+        core_img = np.repeat(strip_u8, module_size, axis=1)
+        if quiet_zone > 0:
+            qz_px = quiet_zone * module_size
+            out_h = core_img.shape[0] + 2 * qz_px
+            out_w = core_img.shape[1] + 2 * qz_px
+            img_arr = np.full((out_h, out_w, 3), 255, dtype=np.uint8)
+            img_arr[qz_px : qz_px + core_img.shape[0], qz_px : qz_px + core_img.shape[1], :] = core_img
+        else:
+            img_arr = core_img
+        return Image.fromarray(img_arr, mode="RGB")
+
     rgb = matrix.to_rgb_array()
     if quiet_zone > 0:
         total = n + 2 * quiet_zone
@@ -101,14 +121,10 @@ def _find_11311_unit(luma_row: NDArray[np.float64]) -> float | None:
     return None
 
 
-def image_to_rgb_grid(
+def image_to_rgb_grid_and_box(
     image_or_path: Image.Image | str | os.PathLike[str] | NDArray[np.uint8],
-) -> NDArray[np.float64]:
-    """Extract an (N, N, 3) module-averaged RGB grid from a clean ColorQR image.
-
-    Automatically detects quiet-zone margins and module pixel size using the
-    Top-Left finder pattern's 1:1:3:1:1 horizontal scanlines.
-    """
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Extract both (N, N, 3) module-averaged RGB grid and cropped symbol RGB pixel box."""
     arr = _load_rgb_array(image_or_path)
     # All 7 non-white MCY colors have min(R,G,B) == 0 ideally, while white is 255.
     # Thresholding at 128 aligns with the 50% edge midpoint under resize/JPEG blur.
@@ -170,4 +186,62 @@ def image_to_rgb_grid(
             ix1 = max(ix0 + 1, min(box_w, int(np.ceil(x0 + 0.75 * cell_w))))
             rgb_grid[r, c] = np.mean(box[iy0:iy1, ix0:ix1], axis=(0, 1))
 
+    return rgb_grid, box
+
+
+def image_to_rgb_grid(
+    image_or_path: Image.Image | str | os.PathLike[str] | NDArray[np.uint8],
+) -> NDArray[np.float64]:
+    """Extract an (N, N, 3) module-averaged RGB grid from a clean ColorQR image."""
+    rgb_grid, _ = image_to_rgb_grid_and_box(image_or_path)
     return rgb_grid
+
+
+def sample_audio_strips_from_box(
+    box: NDArray[np.float64],
+    n: int,
+    strip_rows: NDArray[np.intp],
+    strip_cols: NDArray[np.intp],
+    is_down: NDArray[np.bool_],
+    sub_px: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Sample continuous 1px vertical strips inside box along serpentine columns."""
+    box_h, box_w = box.shape[:2]
+    cell_h = box_h / float(n)
+    cell_w = box_w / float(n)
+
+    # Horizontally average interior 50% of each column once to suppress noise without vertical blur
+    col_means = np.empty((n, box_h, 3), dtype=np.float64)
+    for c in range(n):
+        x0 = c * cell_w
+        ix0 = max(0, min(box_w - 1, int(np.floor(x0 + 0.25 * cell_w))))
+        ix1 = max(ix0 + 1, min(box_w, int(np.ceil(x0 + 0.75 * cell_w))))
+        col_means[c] = np.mean(box[:, ix0:ix1, :], axis=1)
+
+    m = strip_rows.size
+    steps = np.arange(sub_px, dtype=np.float64)
+    down_frac = (steps + 0.5) / float(sub_px)
+    up_frac = (sub_px - 1.0 - steps + 0.5) / float(sub_px)
+
+    r_coords = np.empty(m * sub_px, dtype=np.float64)
+    c_coords = np.empty(m * sub_px, dtype=np.float64)
+    samples = np.empty((m * sub_px, 3), dtype=np.float64)
+
+    for i in range(m):
+        r = int(strip_rows[i])
+        c = int(strip_cols[i])
+        fracs = down_frac if bool(is_down[i]) else up_frac
+        rc = r + fracs
+        y_px = np.clip(rc * cell_h - 0.5, 0.0, float(box_h - 1))
+        y0 = np.floor(y_px).astype(np.intp)
+        y1 = np.minimum(box_h - 1, y0 + 1)
+        wy = (y_px - y0)[:, None]
+        strip_c = col_means[c]
+
+        dst0 = i * sub_px
+        dst1 = dst0 + sub_px
+        r_coords[dst0:dst1] = rc
+        c_coords[dst0:dst1] = float(c)
+        samples[dst0:dst1] = (1.0 - wy) * strip_c[y0] + wy * strip_c[y1]
+
+    return samples, r_coords, c_coords

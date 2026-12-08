@@ -1,8 +1,8 @@
 import {
-  decodeAudioPayloadWithPlc,
-  encodeAudioPayload,
+  decodeAudioHeaderRs,
   encodePcm16Wav,
-  selectAudioVersionAndPack,
+  prepareContinuousAudioSamples,
+  reconstructPcm16FromCalibratedStrips,
 } from "./audioCodec.ts";
 import { type CalibrationMode, classifyRgbGrid } from "./calibration.ts";
 import {
@@ -12,7 +12,9 @@ import {
 } from "./dataEncoding.ts";
 import {
   binarizeGridWithCorners,
-  calibrateRgbGridToAudioLevels,
+  calibrateHeaderToCmyBits,
+  calibrateSingleSample,
+  fitAudioCalibrationModel,
 } from "./floatCalibration.ts";
 import {
   AUDIO_FORMAT_MASK,
@@ -21,29 +23,23 @@ import {
   decodeVersionInfo,
 } from "./formatInfo.ts";
 import {
-  audioDataModuleIndices,
+  applyAudioFormatInfo,
+  audioSerpentineCoords,
   buildAudioBaseGrid,
   buildBaseGrid,
   dataModuleIndices,
   maskPatterns,
-  packCodewordsToAudioLevels,
   packCodewordsToCmyBits,
   readFormatInfoSamples,
   readVersionInfoSamples,
-  selectBestAudioMasksAndApply,
   selectBestMasksAndApply,
-  unpackAudioLevelsToCodewords,
   unpackCmyBitsToCodewords,
 } from "./layout.ts";
+import { rsDeinterleaveAndDecode, rsEncodeAndInterleave } from "./rs.ts";
 import {
-  rsDeinterleaveAndDecode,
-  rsDeinterleaveAndDecodeTolerant,
-  rsEncodeAndInterleave,
-} from "./rs.ts";
-import {
-  AUDIO_CHANNEL_LEVELS,
+  AUDIO_DEFAULT_SUB_PX,
+  AUDIO_STRIP_SCALE,
   MIN_AUDIO_VERSION,
-  getAudioRSSpec,
   getRSSpec,
   versionFromSize,
 } from "./spec.ts";
@@ -57,6 +53,7 @@ import {
   ECLevel,
   FormatError,
   ReedSolomonError,
+  type SubRowSampler,
   parseECLevel,
 } from "./types.ts";
 
@@ -112,8 +109,7 @@ export interface AudioEncodeOptions {
   readonly version?: number | null;
   readonly profile?: AudioProfile | string;
   readonly targetSampleRate?: number;
-  readonly bitsPerSample?: number;
-  readonly masks?: readonly [number, number, number] | null;
+  readonly subPx?: number;
 }
 
 export function encodeAudioMatrix(
@@ -124,172 +120,183 @@ export function encodeAudioMatrix(
   const ecLevel = parseECLevel(options.ecLevel ?? ECLevel.M);
   const version = options.version ?? null;
   const profile = options.profile ?? AudioProfile.BALANCED;
-  const masks = options.masks ?? null;
+  const subPx = options.subPx ?? AUDIO_DEFAULT_SUB_PX;
 
-  if (masks !== null && (masks.length !== 3 || masks.some((m) => m < 0 || m > 7))) {
-    throw new Error(`masks must be a 3-tuple of ints in 0..7, got ${String(masks)}`);
-  }
-
-  const encoded = encodeAudioPayload(
+  const prep = prepareContinuousAudioSamples(
     pcm16,
     srcSampleRate,
     profile,
     options.targetSampleRate,
-    options.bitsPerSample,
+    subPx,
+    version,
   );
-  const packed = selectAudioVersionAndPack(encoded.payload, ecLevel, version);
-  const spec = getAudioRSSpec(packed.version, ecLevel);
-  const codewords = rsEncodeAndInterleave(packed.dataCodewords, spec);
 
-  const { rgbFloat: baseRgbFloat, funcMask, size } = buildAudioBaseGrid(packed.version);
-  const indices = audioDataModuleIndices(packed.version);
-  const levels = packCodewordsToAudioLevels(codewords, indices.length);
-  const baseLevels = new Uint8Array(size * size * 3);
-  for (let i = 0; i < indices.length; i++) {
-    const dst = indices[i] * 3;
-    const src = i * 3;
-    baseLevels[dst] = levels[src];
-    baseLevels[dst + 1] = levels[src + 1];
-    baseLevels[dst + 2] = levels[src + 2];
+  const { rgbFloat: baseRgbFloat, size: n } = buildAudioBaseGrid(prep.version);
+  applyAudioFormatInfo(baseRgbFloat, n, ecLevel, 0);
+  const layout = audioSerpentineCoords(prep.version);
+
+  const hdrCmy = packCodewordsToCmyBits(prep.headerRs30, layout.headerRows.length);
+  for (let i = 0; i < layout.headerRows.length; i++) {
+    const r = layout.headerRows[i];
+    const c = layout.headerCols[i];
+    const base = (r * n + c) * 3;
+    baseRgbFloat[base] = 1 - hdrCmy[i * 3];
+    baseRgbFloat[base + 1] = 1 - hdrCmy[i * 3 + 1];
+    baseRgbFloat[base + 2] = 1 - hdrCmy[i * 3 + 2];
   }
 
-  const masked = selectBestAudioMasksAndApply(
-    baseRgbFloat,
-    baseLevels,
-    funcMask,
-    size,
-    ecLevel,
-    masks,
-  );
-  const cmy = new Uint8Array(masked.rgbFloat.length);
-  for (let i = 0; i < masked.rgbFloat.length; i++) {
-    cmy[i] = masked.rgbFloat[i] < 0.5 ? 1 : 0;
+  // Full vertical pixel strip buffer of shape (n * subPx, n, 3)
+  const audioPixels = new Float32Array(n * subPx * n * 3);
+  for (let r = 0; r < n; r++) {
+    for (let dy = 0; dy < subPx; dy++) {
+      const dstRow = r * subPx + dy;
+      for (let c = 0; c < n; c++) {
+        const src = (r * n + c) * 3;
+        const dst = (dstRow * n + c) * 3;
+        audioPixels[dst] = baseRgbFloat[src];
+        audioPixels[dst + 1] = baseRgbFloat[src + 1];
+        audioPixels[dst + 2] = baseRgbFloat[src + 2];
+      }
+    }
+  }
+
+  const nStripMods = layout.stripRows.length;
+  const rowTriplets = new Float64Array(nStripMods * subPx * 3);
+  rowTriplets.fill(0.5);
+  for (let i = 0; i < prep.totalSamples; i++) {
+    rowTriplets[i] = Math.max(0.0, Math.min(1.0, 0.5 + AUDIO_STRIP_SCALE * prep.waveNorm[i]));
+  }
+
+  for (let i = 0; i < nStripMods; i++) {
+    const r = layout.stripRows[i];
+    const c = layout.stripCols[i];
+    const down = layout.isDown[i] !== 0;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    for (let step = 0; step < subPx; step++) {
+      const srcBase = (i * subPx + step) * 3;
+      const targetRow = down ? r * subPx + step : (r + 1) * subPx - 1 - step;
+      const dst = (targetRow * n + c) * 3;
+      const vr = rowTriplets[srcBase];
+      const vg = rowTriplets[srcBase + 1];
+      const vb = rowTriplets[srcBase + 2];
+      audioPixels[dst] = vr;
+      audioPixels[dst + 1] = vg;
+      audioPixels[dst + 2] = vb;
+      sumR += vr;
+      sumG += vg;
+      sumB += vb;
+    }
+    const coarse = (r * n + c) * 3;
+    baseRgbFloat[coarse] = sumR / subPx;
+    baseRgbFloat[coarse + 1] = sumG / subPx;
+    baseRgbFloat[coarse + 2] = sumB / subPx;
+  }
+
+  const rgbFloat = Float32Array.from(baseRgbFloat);
+  const cmy = new Uint8Array(rgbFloat.length);
+  for (let i = 0; i < rgbFloat.length; i++) {
+    cmy[i] = rgbFloat[i] < 0.5 ? 1 : 0;
   }
 
   return {
-    version: packed.version,
+    version: prep.version,
     ecLevel,
-    masks: masked.masks,
-    size,
+    masks: [0, 0, 0],
+    size: n,
     cmy,
     isAudio: true,
-    rgbFloat: masked.rgbFloat,
+    rgbFloat,
+    audioPixels,
+    audioSubPx: subPx,
   };
 }
 
-function decodeAudioLevelsGrid(
-  levelsGrid: Uint8Array,
-  version: number,
-  ecLevel: ECLevel,
-  masks: readonly [number, number, number],
-  formatBitErrors: number,
-): DecodeResult {
-  const spec = getAudioRSSpec(version, ecLevel);
-  const indices = audioDataModuleIndices(version);
-  const patterns = maskPatterns(version);
-
-  const unmasked = new Uint8Array(indices.length * 3);
-  const maxR = AUDIO_CHANNEL_LEVELS[0] - 1;
-  const maxG = AUDIO_CHANNEL_LEVELS[1] - 1;
-  const maxB = AUDIO_CHANNEL_LEVELS[2] - 1;
-
-  for (let i = 0; i < indices.length; i++) {
-    const gridCell = indices[i];
-    const src = gridCell * 3;
-    const dst = i * 3;
-    const r = levelsGrid[src];
-    const g = levelsGrid[src + 1];
-    const b = levelsGrid[src + 2];
-    unmasked[dst] = patterns[masks[0]][gridCell] === 1 ? maxR - r : r;
-    unmasked[dst + 1] = patterns[masks[1]][gridCell] === 1 ? maxG - g : g;
-    unmasked[dst + 2] = patterns[masks[2]][gridCell] === 1 ? maxB - b : b;
+export function decodeAudioFromMatrix(matrix: ColorQRMatrix): DecodeResult {
+  if (!matrix.isAudio || !matrix.audioPixels) {
+    throw new DecodeError("Matrix is not a continuous Audio ColorQRMatrix");
+  }
+  const n = matrix.size;
+  const subPx = Math.max(1, matrix.audioSubPx ?? AUDIO_DEFAULT_SUB_PX);
+  const expectedLen = n * subPx * n * 3;
+  if (matrix.audioPixels.length !== expectedLen) {
+    throw new DecodeError(`Expected ${expectedLen} audioPixels, got ${matrix.audioPixels.length}`);
   }
 
-  const codewords = unpackAudioLevelsToCodewords(unmasked, spec.totalCodewords);
-  const {
-    data: dataCw,
-    validMask,
-    correctedErrors,
-    failedBlocks,
-  } = rsDeinterleaveAndDecodeTolerant(codewords, spec);
+  if (matrix.version >= 7) {
+    decodeVersionInfo(readVersionInfoSamples(matrix.cmy, n), matrix.version);
+  }
+  const { ecLevel, masks, totalBitErrors } = decodeFormatInfoChannels(
+    readFormatInfoSamples(matrix.cmy, n),
+    AUDIO_FORMAT_MASK,
+  );
 
-  const decoded = decodeAudioPayloadWithPlc(dataCw, validMask);
-  const wavBytes = encodePcm16Wav(decoded.pcm16, decoded.sampleRate);
+  const layout = audioSerpentineCoords(matrix.version);
+  const hdrCmy = new Uint8Array(layout.headerRows.length * 3);
+  for (let i = 0; i < layout.headerRows.length; i++) {
+    const src = (layout.headerRows[i] * n + layout.headerCols[i]) * 3;
+    hdrCmy[i * 3] = matrix.cmy[src];
+    hdrCmy[i * 3 + 1] = matrix.cmy[src + 1];
+    hdrCmy[i * 3 + 2] = matrix.cmy[src + 2];
+  }
+  const hdrCw = unpackCmyBitsToCodewords(hdrCmy, 30);
+  const hdr = decodeAudioHeaderRs(hdrCw);
+  if (hdr.subPx !== subPx) {
+    throw new DecodeError(`Matrix subPx=${subPx} != header subPx=${hdr.subPx}`);
+  }
+
+  const nMods = layout.stripRows.length;
+  const calibrated = new Float64Array(nMods * subPx * 3);
+  for (let i = 0; i < nMods; i++) {
+    const r = layout.stripRows[i];
+    const c = layout.stripCols[i];
+    const down = layout.isDown[i] !== 0;
+    for (let step = 0; step < subPx; step++) {
+      const targetRow = down ? r * subPx + step : (r + 1) * subPx - 1 - step;
+      const src = (targetRow * n + c) * 3;
+      const dst = (i * subPx + step) * 3;
+      calibrated[dst] = matrix.audioPixels[src];
+      calibrated[dst + 1] = matrix.audioPixels[src + 1];
+      calibrated[dst + 2] = matrix.audioPixels[src + 2];
+    }
+  }
+
+  const pcm16 = reconstructPcm16FromCalibratedStrips(
+    calibrated,
+    layout.touchesEnter,
+    layout.touchesExit,
+    subPx,
+    hdr.sampleRate,
+    hdr.totalSamples,
+    hdr.peakPcm16,
+    0.0,
+    false,
+  );
+  const wavBytes = encodePcm16Wav(pcm16, hdr.sampleRate);
   const audioInfo: AudioDecodeInfo = {
-    sampleRate: decoded.sampleRate,
-    bitsPerSample: decoded.bitsPerSample,
-    profile: decoded.profile,
-    pcm16: decoded.pcm16,
-    durationSec: decoded.pcm16.length / decoded.sampleRate,
-    totalFrames: decoded.totalFrames,
-    plcFrames: decoded.plcFrames,
-    failedRsBlocks: failedBlocks,
-    totalRsBlocks: spec.totalBlocks,
-    audioDataBytes: decoded.audioDataBytes,
+    sampleRate: hdr.sampleRate,
+    profile: hdr.profile,
+    pcm16,
+    durationSec: pcm16.length / hdr.sampleRate,
+    subPx,
+    totalSamples: hdr.totalSamples,
+    peakPcm16: hdr.peakPcm16,
+    headerCorrectedErrors: hdr.correctedErrors,
   };
-
   return {
     data: wavBytes,
     text: null,
-    version,
+    version: matrix.version,
     ecLevel,
     masks,
     modes: [],
     compressed: false,
-    correctedErrors,
-    formatBitErrors,
+    correctedErrors: hdr.correctedErrors,
+    formatBitErrors: totalBitErrors,
     extension: "wav",
     audio: audioInfo,
   };
-}
-
-export function decodeAudioMatrixFromFloat(
-  rgbFloat: Float32Array | Float64Array,
-  size: number,
-): DecodeResult {
-  if (rgbFloat.length !== size * size * 3) {
-    throw new DecodeError(`Expected ${size * size * 3} RGB float values, got ${rgbFloat.length}`);
-  }
-  let version: number;
-  try {
-    version = versionFromSize(size);
-  } catch (err) {
-    throw new DecodeError((err as Error).message);
-  }
-  if (version < MIN_AUDIO_VERSION) {
-    throw new DecodeError(
-      `Audio ColorQR requires version >= ${MIN_AUDIO_VERSION}, got V${version}`,
-    );
-  }
-
-  const binCmy = new Uint8Array(rgbFloat.length);
-  for (let i = 0; i < rgbFloat.length; i++) {
-    binCmy[i] = rgbFloat[i] < 0.5 ? 1 : 0;
-  }
-
-  if (version >= 7) {
-    const vSamples = readVersionInfoSamples(binCmy, size);
-    decodeVersionInfo(vSamples, version);
-  }
-  const fmtSamples = readFormatInfoSamples(binCmy, size);
-  const { ecLevel, masks, totalBitErrors } = decodeFormatInfoChannels(
-    fmtSamples,
-    AUDIO_FORMAT_MASK,
-  );
-
-  const nn = size * size;
-  const levelsGrid = new Uint8Array(rgbFloat.length);
-  for (let i = 0; i < nn; i++) {
-    const base = i * 3;
-    const r = Math.max(0, Math.min(1, rgbFloat[base]));
-    const g = Math.max(0, Math.min(1, rgbFloat[base + 1]));
-    const b = Math.max(0, Math.min(1, rgbFloat[base + 2]));
-    levelsGrid[base] = Math.round(r * 3);
-    levelsGrid[base + 1] = Math.round(g * 7);
-    levelsGrid[base + 2] = Math.round(b);
-  }
-
-  return decodeAudioLevelsGrid(levelsGrid, version, ecLevel, masks, totalBitErrors);
 }
 
 export async function decodeMatrix(cmyGrid: Uint8Array, size: number): Promise<DecodeResult> {
@@ -352,26 +359,11 @@ const CALIBRATION_STRATEGY_ORDER: readonly CalibrationMode[] = [
   "kmeans-lab-global",
 ];
 
-const AUDIO_CALIBRATION_STRATEGIES: readonly (readonly [boolean, boolean, boolean])[] = [
-  [true, true, true],
-  [false, true, true],
-  [true, false, true],
-  [false, false, true],
-];
-
-function isBetterAudioResult(a: DecodeResult, b: DecodeResult): boolean {
-  const aa = a.audio!;
-  const ab = b.audio!;
-  if (aa.failedRsBlocks !== ab.failedRsBlocks) {
-    return aa.failedRsBlocks < ab.failedRsBlocks;
-  }
-  if (aa.plcFrames !== ab.plcFrames) {
-    return aa.plcFrames < ab.plcFrames;
-  }
-  return a.correctedErrors < b.correctedErrors;
-}
-
-export function decodeAudioRgbGrid(rgbGrid: Float64Array, size: number): DecodeResult {
+export function decodeAudioRgbGrid(
+  rgbGrid: Float64Array,
+  size: number,
+  subRowSampler?: SubRowSampler,
+): DecodeResult {
   if (rgbGrid.length !== size * size * 3) {
     throw new DecodeError(`Expected ${size * size * 3} RGB values, got ${rgbGrid.length}`);
   }
@@ -398,45 +390,138 @@ export function decodeAudioRgbGrid(rgbGrid: Float64Array, size: number): DecodeR
     AUDIO_FORMAT_MASK,
   );
 
-  let bestRes: DecodeResult | null = null;
+  const layout = audioSerpentineCoords(version);
+  let bestModel = null as ReturnType<typeof fitAudioCalibrationModel> | null;
+  let hdr: ReturnType<typeof decodeAudioHeaderRs> | null = null;
   let lastError: unknown = null;
 
-  for (const [deblur, useBrAlignment, usePilotLut] of AUDIO_CALIBRATION_STRATEGIES) {
+  const rawHdrCmy = new Uint8Array(layout.headerRows.length * 3);
+  for (let i = 0; i < layout.headerRows.length; i++) {
+    const src = (layout.headerRows[i] * size + layout.headerCols[i]) * 3;
+    rawHdrCmy[i * 3] = binCmy[src];
+    rawHdrCmy[i * 3 + 1] = binCmy[src + 1];
+    rawHdrCmy[i * 3 + 2] = binCmy[src + 2];
+  }
+
+  for (const useBr of [true, false]) {
     try {
-      const levelsGrid = calibrateRgbGridToAudioLevels(rgbGrid, size, {
-        deblur,
-        useBrAlignment,
-        usePilotLut,
-      });
-      const res = decodeAudioLevelsGrid(levelsGrid, version, ecLevel, masks, totalBitErrors);
-      if (res.audio && res.audio.failedRsBlocks === 0 && res.audio.plcFrames === 0 && res.correctedErrors === 0) {
-        return res;
+      const model = fitAudioCalibrationModel(rgbGrid, size, useBr);
+      const calHdrCmy = calibrateHeaderToCmyBits(
+        rgbGrid,
+        layout.headerRows,
+        layout.headerCols,
+        model,
+      );
+      for (const candCmy of [calHdrCmy, rawHdrCmy]) {
+        try {
+          const cw = unpackCmyBitsToCodewords(candCmy, 30);
+          hdr = decodeAudioHeaderRs(cw);
+          bestModel = model;
+          break;
+        } catch (err) {
+          lastError = err;
+        }
       }
-      if (bestRes === null || isBetterAudioResult(res, bestRes)) {
-        bestRes = res;
-      }
+      if (hdr !== null) break;
     } catch (err) {
-      if (
-        err instanceof FormatError ||
-        err instanceof ReedSolomonError ||
-        err instanceof DecodeError
-      ) {
-        lastError = err;
-        continue;
-      }
-      throw err;
+      lastError = err;
     }
   }
 
-  if (bestRes !== null) {
-    return bestRes;
+  if (hdr === null || bestModel === null) {
+    throw (lastError ?? new DecodeError("Failed to decode continuous audio header"));
   }
-  throw lastError ?? new DecodeError("Failed to decode Audio RGB grid");
+
+  let samplesRgb: Float64Array;
+  let sampleRowCoords: Float64Array;
+  let sampleColCoords: Float64Array;
+
+  if (subRowSampler) {
+    const sampled = subRowSampler(
+      layout.stripRows,
+      layout.stripCols,
+      layout.isDown,
+      hdr.subPx,
+    );
+    samplesRgb = sampled.samplesRgb;
+    sampleRowCoords = sampled.sampleRowCoords;
+    sampleColCoords = sampled.sampleColCoords;
+  } else if (hdr.subPx === 1) {
+    const m = layout.stripRows.length;
+    samplesRgb = new Float64Array(m * 3);
+    sampleRowCoords = new Float64Array(m);
+    sampleColCoords = new Float64Array(m);
+    for (let i = 0; i < m; i++) {
+      const r = layout.stripRows[i];
+      const c = layout.stripCols[i];
+      const src = (r * size + c) * 3;
+      samplesRgb[i * 3] = rgbGrid[src];
+      samplesRgb[i * 3 + 1] = rgbGrid[src + 1];
+      samplesRgb[i * 3 + 2] = rgbGrid[src + 2];
+      sampleRowCoords[i] = r;
+      sampleColCoords[i] = c;
+    }
+  } else {
+    throw new DecodeError("Continuous 1px audio symbol (subPx > 1) requires subRowSampler");
+  }
+
+  const totalRows = (samplesRgb.length / 3) | 0;
+  const calibrated = new Float64Array(totalRows * 3);
+  for (let i = 0; i < totalRows; i++) {
+    const [lr, lg, lb] = calibrateSingleSample(
+      samplesRgb[i * 3],
+      samplesRgb[i * 3 + 1],
+      samplesRgb[i * 3 + 2],
+      sampleRowCoords[i],
+      sampleColCoords[i],
+      bestModel,
+    );
+    calibrated[i * 3] = lr;
+    calibrated[i * 3 + 1] = lg;
+    calibrated[i * 3 + 2] = lb;
+  }
+
+  const pcm16 = reconstructPcm16FromCalibratedStrips(
+    calibrated,
+    layout.touchesEnter,
+    layout.touchesExit,
+    hdr.subPx,
+    hdr.sampleRate,
+    hdr.totalSamples,
+    hdr.peakPcm16,
+    bestModel.psfAlpha,
+    bestModel.isDegraded,
+  );
+  const wavBytes = encodePcm16Wav(pcm16, hdr.sampleRate);
+  const audioInfo: AudioDecodeInfo = {
+    sampleRate: hdr.sampleRate,
+    profile: hdr.profile,
+    pcm16,
+    durationSec: pcm16.length / hdr.sampleRate,
+    subPx: hdr.subPx,
+    totalSamples: hdr.totalSamples,
+    peakPcm16: hdr.peakPcm16,
+    headerCorrectedErrors: hdr.correctedErrors,
+  };
+  return {
+    data: wavBytes,
+    text: null,
+    version,
+    ecLevel,
+    masks,
+    modes: [],
+    compressed: false,
+    correctedErrors: hdr.correctedErrors,
+    formatBitErrors: totalBitErrors,
+    extension: "wav",
+    audio: audioInfo,
+  };
 }
 
 export async function decodeRgbGrid(
   rgbGrid: Float64Array,
   size: number,
+  subRowSampler?: SubRowSampler,
 ): Promise<DecodeResult> {
   let detectedAudio = false;
   try {
@@ -448,7 +533,7 @@ export async function decodeRgbGrid(
   }
 
   if (detectedAudio) {
-    return decodeAudioRgbGrid(rgbGrid, size);
+    return decodeAudioRgbGrid(rgbGrid, size, subRowSampler);
   }
 
   let lastError: unknown = null;
@@ -470,7 +555,7 @@ export async function decodeRgbGrid(
   }
 
   try {
-    return decodeAudioRgbGrid(rgbGrid, size);
+    return decodeAudioRgbGrid(rgbGrid, size, subRowSampler);
   } catch {
     throw lastError ?? new DecodeError("Failed to decode RGB grid");
   }
@@ -486,6 +571,38 @@ export function matrixToRgba(
   const pxSize = totalMod * moduleSize;
   const rgba = new Uint8ClampedArray(pxSize * pxSize * 4);
   rgba.fill(255);
+
+  if (matrix.audioPixels) {
+    const subPx = Math.max(1, matrix.audioSubPx ?? AUDIO_DEFAULT_SUB_PX);
+    const audioPx = matrix.audioPixels;
+    const totalSrcRows = n * subPx;
+    const corePx = n * moduleSize;
+    const qzPx = quietZone * moduleSize;
+    for (let dy = 0; dy < corePx; dy++) {
+      const srcRow =
+        moduleSize === subPx
+          ? dy
+          : Math.min(totalSrcRows - 1, Math.floor(((dy + 0.5) * subPx) / moduleSize));
+      const dstY = qzPx + dy;
+      const rowBase = dstY * pxSize;
+      for (let c = 0; c < n; c++) {
+        const src = (srcRow * n + c) * 3;
+        const R = Math.round(Math.max(0, Math.min(1, audioPx[src])) * 255);
+        const G = Math.round(Math.max(0, Math.min(1, audioPx[src + 1])) * 255);
+        const B = Math.round(Math.max(0, Math.min(1, audioPx[src + 2])) * 255);
+        const px0 = qzPx + c * moduleSize;
+        for (let dx = 0; dx < moduleSize; dx++) {
+          const dst = (rowBase + px0 + dx) * 4;
+          rgba[dst] = R;
+          rgba[dst + 1] = G;
+          rgba[dst + 2] = B;
+          rgba[dst + 3] = 255;
+        }
+      }
+    }
+    return { rgba, width: pxSize, height: pxSize };
+  }
+
   const floatGrid = matrix.rgbFloat;
 
   for (let r = 0; r < n; r++) {

@@ -157,9 +157,9 @@ app.innerHTML = `
       <div class="field">
         <label for="gen-audio-profile">音声プロファイル</label>
         <select id="gen-audio-profile">
-          <option value="balanced" selected>バランス (6kHz / 3bit · 標準)</option>
-          <option value="long">長時間 (6kHz / 2bit · 長尺)</option>
-          <option value="clear">高音質 (8kHz / 4bit · 明瞭)</option>
+          <option value="balanced" selected>バランス (6kHz · 1px連続 · 推奨)</option>
+          <option value="long">長時間 (4kHz · 1px連続 · 長尺)</option>
+          <option value="clear">高音質 (8kHz · 1px連続 · 明瞭)</option>
         </select>
       </div>
       <div class="field">
@@ -564,11 +564,9 @@ function showResult(res: DecodeResult): void {
     btnScanAudioPlay.textContent = "▶ 再生";
     scanAudioProgress.style.width = "0%";
     scanAudioTime.textContent = `0:00 / ${formatAudioTime(a.durationSec)}`;
-    const plcNote =
-      a.plcFrames > 0 || a.failedRsBlocks > 0
-        ? ` · PLC ${a.plcFrames}/${a.totalFrames} (RS欠損 ${a.failedRsBlocks}/${a.totalRsBlocks})`
-        : ` · ${a.totalFrames}フレーム完全復号`;
-    scanAudioStats.textContent = `${a.sampleRate}Hz · ${a.bitsPerSample}bit${plcNote}`;
+    const hdrNote =
+      a.headerCorrectedErrors > 0 ? ` · ヘッダ訂正 ${a.headerCorrectedErrors}B` : "";
+    scanAudioStats.textContent = `${a.sampleRate}Hz · 1px連続帯 (幅${a.subPx}px)${hdrNote}`;
     btnSaveBin.textContent = "WAV を保存";
     resultCard.classList.remove("hidden");
     btnResume.classList.toggle("hidden", !mediaStream);
@@ -1024,9 +1022,9 @@ async function updateGenerator(): Promise<void> {
       const matrix = encodeAudioMatrix(genAudioData.pcm16, genAudioData.sampleRate, {
         ecLevel,
         profile,
+        subPx: 10,
       });
-      const moduleSize = matrix.size > 90 ? 6 : 10;
-      const rendered = matrixToRgba(matrix, moduleSize, 4);
+      const rendered = matrixToRgba(matrix, 10, 4);
       lastGeneratedPngData = rendered;
 
       qrPreview.width = rendered.width;

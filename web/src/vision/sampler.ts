@@ -1,3 +1,4 @@
+import type { SubRowSampler } from "../core/types.ts";
 import {
   type AlignmentMesh,
   type HomographyMatrix,
@@ -194,14 +195,18 @@ function find11311UnitClean(lumaRow: Float64Array, len: number): number | null {
   return null;
 }
 
-/**
- * Clean PNG / zero-margin / tiny-module fast path matching Python image_io.py.
- */
-export function cleanImageToRgbGrid(
+export interface CleanBoxBounds {
+  readonly r0: number;
+  readonly r1: number;
+  readonly c0: number;
+  readonly c1: number;
+}
+
+export function cleanImageToRgbGridAndBox(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
-): { readonly rgbGrid: Float64Array; readonly size: number } | null {
+): { readonly rgbGrid: Float64Array; readonly size: number; readonly box: CleanBoxBounds } | null {
   let r0 = height;
   let r1 = -1;
   let c0 = width;
@@ -290,5 +295,194 @@ export function cleanImageToRgbGrid(
     }
   }
 
-  return { rgbGrid, size: n };
+  return { rgbGrid, size: n, box: { r0, r1, c0, c1 } };
+}
+
+/**
+ * Clean PNG / zero-margin / tiny-module fast path matching Python image_io.py.
+ */
+export function cleanImageToRgbGrid(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): { readonly rgbGrid: Float64Array; readonly size: number } | null {
+  const res = cleanImageToRgbGridAndBox(rgba, width, height);
+  return res ? { rgbGrid: res.rgbGrid, size: res.size } : null;
+}
+
+const HORIZ_STRIP_OFFSETS: readonly number[] = [0.3, 0.4, 0.5, 0.6, 0.7];
+
+export function createHomographySubRowSampler(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  h: HomographyMatrix,
+): SubRowSampler {
+  return (stripRows, stripCols, isDown, subPx) => {
+    const m = stripRows.length;
+    const total = m * subPx;
+    const samplesRgb = new Float64Array(total * 3);
+    const sampleRowCoords = new Float64Array(total);
+    const sampleColCoords = new Float64Array(total);
+    const invH = 1.0 / HORIZ_STRIP_OFFSETS.length;
+
+    for (let i = 0; i < m; i++) {
+      const r = stripRows[i];
+      const c = stripCols[i];
+      const down = isDown[i] !== 0;
+      for (let step = 0; step < subPx; step++) {
+        const yFrac = down
+          ? (step + 0.5) / subPx
+          : (subPx - 1 - step + 0.5) / subPx;
+        const rc = r + yFrac;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        for (let k = 0; k < HORIZ_STRIP_OFFSETS.length; k++) {
+          const pt = applyHomography(h, c + HORIZ_STRIP_OFFSETS[k], rc);
+          const [sr, sg, sb] = bilinearRgb(rgba, width, height, pt.x - 0.5, pt.y - 0.5);
+          sumR += sr;
+          sumG += sg;
+          sumB += sb;
+        }
+        const idx = i * subPx + step;
+        sampleRowCoords[idx] = rc;
+        sampleColCoords[idx] = c;
+        samplesRgb[idx * 3] = sumR * invH;
+        samplesRgb[idx * 3 + 1] = sumG * invH;
+        samplesRgb[idx * 3 + 2] = sumB * invH;
+      }
+    }
+    return { samplesRgb, sampleRowCoords, sampleColCoords };
+  };
+}
+
+export function createMeshSubRowSampler(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  mesh: AlignmentMesh,
+  n: number,
+): SubRowSampler {
+  const maxCell = mesh.k - 2;
+  const cellIdxForCoord = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    let ci = 0;
+    for (let c = 1; c <= maxCell; c++) {
+      if (i >= mesh.coords[c]) ci = c;
+    }
+    cellIdxForCoord[i] = ci;
+  }
+  const stride = mesh.k - 1;
+
+  return (stripRows, stripCols, isDown, subPx) => {
+    const m = stripRows.length;
+    const total = m * subPx;
+    const samplesRgb = new Float64Array(total * 3);
+    const sampleRowCoords = new Float64Array(total);
+    const sampleColCoords = new Float64Array(total);
+    const invH = 1.0 / HORIZ_STRIP_OFFSETS.length;
+
+    for (let i = 0; i < m; i++) {
+      const r = stripRows[i];
+      const c = stripCols[i];
+      const down = isDown[i] !== 0;
+      const h = mesh.cellH[cellIdxForCoord[r] * stride + cellIdxForCoord[c]];
+      for (let step = 0; step < subPx; step++) {
+        const yFrac = down
+          ? (step + 0.5) / subPx
+          : (subPx - 1 - step + 0.5) / subPx;
+        const rc = r + yFrac;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        for (let k = 0; k < HORIZ_STRIP_OFFSETS.length; k++) {
+          const pt = applyHomography(h, c + HORIZ_STRIP_OFFSETS[k], rc);
+          const [sr, sg, sb] = bilinearRgb(rgba, width, height, pt.x - 0.5, pt.y - 0.5);
+          sumR += sr;
+          sumG += sg;
+          sumB += sb;
+        }
+        const idx = i * subPx + step;
+        sampleRowCoords[idx] = rc;
+        sampleColCoords[idx] = c;
+        samplesRgb[idx * 3] = sumR * invH;
+        samplesRgb[idx * 3 + 1] = sumG * invH;
+        samplesRgb[idx * 3 + 2] = sumB * invH;
+      }
+    }
+    return { samplesRgb, sampleRowCoords, sampleColCoords };
+  };
+}
+
+export function createCleanBoxSubRowSampler(
+  rgba: Uint8ClampedArray,
+  width: number,
+  box: CleanBoxBounds,
+  n: number,
+): SubRowSampler {
+  const boxH = box.r1 - box.r0 + 1;
+  const boxW = box.c1 - box.c0 + 1;
+  const cellH = boxH / n;
+  const cellW = boxW / n;
+
+  return (stripRows, stripCols, isDown, subPx) => {
+    const colMeans = new Float64Array(n * boxH * 3);
+    for (let c = 0; c < n; c++) {
+      const x0 = c * cellW;
+      const ix0 = Math.max(0, Math.min(boxW - 1, Math.floor(x0 + 0.25 * cellW)));
+      const ix1 = Math.max(ix0 + 1, Math.min(boxW, Math.ceil(x0 + 0.75 * cellW)));
+      const spanX = ix1 - ix0;
+      const colOff = c * boxH * 3;
+      for (let yy = 0; yy < boxH; yy++) {
+        const srcRow = (box.r0 + yy) * width;
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        for (let xx = ix0; xx < ix1; xx++) {
+          const p = (srcRow + box.c0 + xx) * 4;
+          sr += rgba[p];
+          sg += rgba[p + 1];
+          sb += rgba[p + 2];
+        }
+        const dst = colOff + yy * 3;
+        colMeans[dst] = sr / spanX;
+        colMeans[dst + 1] = sg / spanX;
+        colMeans[dst + 2] = sb / spanX;
+      }
+    }
+
+    const m = stripRows.length;
+    const total = m * subPx;
+    const samplesRgb = new Float64Array(total * 3);
+    const sampleRowCoords = new Float64Array(total);
+    const sampleColCoords = new Float64Array(total);
+
+    for (let i = 0; i < m; i++) {
+      const r = stripRows[i];
+      const c = stripCols[i];
+      const down = isDown[i] !== 0;
+      const colOff = c * boxH * 3;
+      for (let step = 0; step < subPx; step++) {
+        const yFrac = down
+          ? (step + 0.5) / subPx
+          : (subPx - 1 - step + 0.5) / subPx;
+        const rc = r + yFrac;
+        const yPx = Math.max(0, Math.min(boxH - 1, rc * cellH - 0.5));
+        const y0 = Math.floor(yPx);
+        const y1 = Math.min(boxH - 1, y0 + 1);
+        const wy = yPx - y0;
+        const p0 = colOff + y0 * 3;
+        const p1 = colOff + y1 * 3;
+
+        const idx = i * subPx + step;
+        sampleRowCoords[idx] = rc;
+        sampleColCoords[idx] = c;
+        samplesRgb[idx * 3] = (1 - wy) * colMeans[p0] + wy * colMeans[p1];
+        samplesRgb[idx * 3 + 1] = (1 - wy) * colMeans[p0 + 1] + wy * colMeans[p1 + 1];
+        samplesRgb[idx * 3 + 2] = (1 - wy) * colMeans[p0 + 2] + wy * colMeans[p1 + 2];
+      }
+    }
+    return { samplesRgb, sampleRowCoords, sampleColCoords };
+  };
 }

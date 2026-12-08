@@ -262,34 +262,43 @@ export function getRSSpec(version: number, ecLevelInput: ECLevel | string): RSSp
 }
 
 export const MIN_AUDIO_VERSION = 4;
-export const AUDIO_BITS_PER_MODULE = 6;
-export const AUDIO_CHANNEL_LEVELS: readonly [number, number, number] = [4, 8, 2];
 export const AUDIO_PILOT_COUNT = 48;
+export const AUDIO_HEADER_MODULE_COUNT = 80;
+export const AUDIO_DEFAULT_SUB_PX = 10;
+export const AUDIO_SAMPLES_PER_ROW = 3;
+export const AUDIO_STRIP_SCALE = 0.48;
 
 export const AUDIO_PILOT_FLOAT_RGB: readonly (readonly [number, number, number])[] = [
-  [0.0, 0.0, 0.0],
-  [0.0, 1.0 / 7, 0.0],
-  [0.0, 2.0 / 7, 0.0],
-  [0.0, 3.0 / 7, 0.0],
-  [0.0, 1.0, 0.0],
-  [0.0, 6.0 / 7, 0.0],
-  [0.0, 5.0 / 7, 0.0],
-  [0.0, 4.0 / 7, 0.0],
-  [1.0 / 3, 5.0 / 7, 1.0],
-  [2.0 / 3, 5.0 / 7, 1.0],
-  [1.0 / 3, 2.0 / 7, 0.0],
-  [1.0 / 3, 0.0, 0.0],
-  [2.0 / 3, 0.0, 0.0],
-  [1.0, 0.0, 0.0],
-  [0.0, 0.0, 1.0],
-  [1.0, 1.0, 1.0],
+  [0.0, 0.0, 0.0],       //  0: Black / R0 / G0 / B0
+  [0.0, 1.0 / 7, 0.0],   //  1: G1
+  [0.0, 2.0 / 7, 0.0],   //  2: G2
+  [0.0, 3.0 / 7, 0.0],   //  3: G3
+  [0.0, 1.0, 0.0],       //  4: Pure Green / G7
+  [0.0, 6.0 / 7, 0.0],   //  5: G6
+  [0.0, 5.0 / 7, 0.0],   //  6: G5
+  [0.0, 4.0 / 7, 0.0],   //  7: G4
+  [0.0, 0.0, 1.0 / 3],   //  8: B1
+  [0.0, 0.0, 2.0 / 3],   //  9: B2
+  [0.0, 0.0, 1.0],       // 10: Pure Blue / B3
+  [1.0 / 3, 0.0, 0.0],   // 11: R1
+  [2.0 / 3, 0.0, 0.0],   // 12: R2
+  [1.0, 0.0, 0.0],       // 13: Pure Red / R3
+  [0.5, 0.5, 0.5],       // 14: Neutral Mid-Grey (zero signal point)
+  [1.0, 1.0, 1.0],       // 15: Pure White
 ];
 
-const AUDIO_PARITY_RATIO: Record<ECLevel, number> = {
-  L: 0.2,
-  M: 0.34,
-  Q: 0.46,
-  H: 0.56,
+const AUDIO_HEADER_RS_SPEC: RSSpec = {
+  version: 4,
+  ecLevel: ECLevel.H,
+  ecPerBlock: 18,
+  g1Blocks: 1,
+  g1Data: 12,
+  g2Blocks: 0,
+  g2Data: 0,
+  totalBlocks: 1,
+  totalDataCodewords: 12,
+  totalEcCodewords: 18,
+  totalCodewords: 30,
 };
 
 export function audioPilotCoords(version: number): readonly [
@@ -318,41 +327,13 @@ export function audioDataModuleCount(version: number): number {
   if (version < MIN_AUDIO_VERSION || version > MAX_VERSION || !Number.isInteger(version)) {
     throw new Error(`Audio ColorQR requires version in ${MIN_AUDIO_VERSION}..${MAX_VERSION}, got ${version}`);
   }
-  return dataModuleCount(version) - AUDIO_PILOT_COUNT;
+  return dataModuleCount(version) - AUDIO_PILOT_COUNT - AUDIO_HEADER_MODULE_COUNT;
 }
 
-export function getAudioRSSpec(version: number, ecLevelInput: ECLevel | string): RSSpec {
-  const ecLevel = parseECLevel(ecLevelInput);
-  const audioMods = audioDataModuleCount(version);
-  const totalBytes = Math.floor((audioMods * AUDIO_BITS_PER_MODULE) / 8);
-  const maxBlockTotal = 240;
-  const totalBlocks = Math.max(1, Math.ceil(totalBytes / maxBlockTotal));
-  const baseLen = Math.floor(totalBytes / totalBlocks);
-  const rem = totalBytes % totalBlocks;
-  const g2Blocks = rem;
-  const g1Blocks = totalBlocks - rem;
+export function audioMaxSamples(version: number, subPx = AUDIO_DEFAULT_SUB_PX): number {
+  return audioDataModuleCount(version) * subPx * AUDIO_SAMPLES_PER_ROW;
+}
 
-  const rawEc = Math.round(baseLen * AUDIO_PARITY_RATIO[ecLevel]);
-  let ecPerBlock = Math.max(6, Math.floor(rawEc / 2) * 2);
-  ecPerBlock = Math.min(ecPerBlock, Math.max(6, baseLen - 8));
-  if ((ecPerBlock & 1) === 1) ecPerBlock--;
-
-  const g1Data = baseLen - ecPerBlock;
-  const g2Data = g2Blocks > 0 ? baseLen + 1 - ecPerBlock : 0;
-  const totalDataCodewords = g1Blocks * g1Data + g2Blocks * g2Data;
-  const totalEcCodewords = totalBlocks * ecPerBlock;
-
-  return {
-    version,
-    ecLevel,
-    ecPerBlock,
-    g1Blocks,
-    g1Data,
-    g2Blocks,
-    g2Data,
-    totalBlocks,
-    totalDataCodewords,
-    totalEcCodewords,
-    totalCodewords: totalDataCodewords + totalEcCodewords,
-  };
+export function getAudioHeaderRSSpec(): RSSpec {
+  return AUDIO_HEADER_RS_SPEC;
 }

@@ -222,6 +222,111 @@ function sampleRgbaChannelBilinear(
 }
 
 /**
+ * Gradient-invariant sub-pixel centering using symmetric opposing edge crossings
+ * (e.g. finder 7x7 edges at +-1.5, +-2.5; alignment 5x5 edges at +-0.5, +-1.5).
+ */
+function refineSymmetricEdgeCenter(
+  samplePx: (px: number, py: number) => number,
+  initX: number,
+  initY: number,
+  ux: number,
+  uy: number,
+  vx: number,
+  vy: number,
+  mod: number,
+  ringOffset: number,
+  edgeRadii: readonly number[],
+  perpOffsets: readonly number[],
+): Point2D | null {
+  if (mod < 3.0) return null;
+  let cx = initX;
+  let cy = initY;
+  const dt = Math.min(0.1, 0.25 / mod);
+
+  for (let iter = 0; iter < 2; iter++) {
+    const core = samplePx(cx - 0.5, cy - 0.5);
+    const ring =
+      0.25 *
+      (samplePx(cx + ringOffset * ux - 0.5, cy + ringOffset * uy - 0.5) +
+        samplePx(cx - ringOffset * ux - 0.5, cy - ringOffset * uy - 0.5) +
+        samplePx(cx + ringOffset * vx - 0.5, cy + ringOffset * vy - 0.5) +
+        samplePx(cx - ringOffset * vx - 0.5, cy - ringOffset * vy - 0.5));
+    if (!Number.isFinite(core) || !Number.isFinite(ring) || ring - core < 15.0) {
+      return iter > 0 ? { x: cx, y: cy } : null;
+    }
+    const mid = 0.5 * (core + ring);
+
+    const findCrossing = (
+      bx: number,
+      by: number,
+      ax: number,
+      ay: number,
+      targetR: number,
+      darkToLight: boolean,
+    ): number | null => {
+      const lo = targetR - 0.8;
+      const hi = targetR + 0.8;
+      let prevT = lo;
+      let prevV = samplePx(bx + lo * ax - 0.5, by + lo * ay - 0.5);
+      let bestT: number | null = null;
+      let bestDist = Infinity;
+      for (let t = lo + dt; t <= hi + 1e-9; t += dt) {
+        const curV = samplePx(bx + t * ax - 0.5, by + t * ay - 0.5);
+        const crossed = darkToLight
+          ? prevV <= mid && curV >= mid && curV > prevV
+          : prevV >= mid && curV <= mid && curV < prevV;
+        if (crossed) {
+          const frac = (mid - prevV) / (curV - prevV);
+          const tCross = prevT + frac * (t - prevT);
+          const d = Math.abs(tCross - targetR);
+          if (d < bestDist) {
+            bestDist = d;
+            bestT = tCross;
+          }
+        }
+        prevT = t;
+        prevV = curV;
+      }
+      return bestT;
+    };
+
+    const measureAxisShift = (
+      ax: number,
+      ay: number,
+      pxVec: number,
+      pyVec: number,
+    ): number => {
+      let sum = 0;
+      let cnt = 0;
+      for (let pi = 0; pi < perpOffsets.length; pi++) {
+        const po = perpOffsets[pi];
+        const bx = cx + po * pxVec;
+        const by = cy + po * pyVec;
+        for (let ei = 0; ei < edgeRadii.length; ei++) {
+          const r = edgeRadii[ei];
+          const inner = ei % 2 === 0; // inner edge dark->light on left, light->dark on right
+          const tNeg = findCrossing(bx, by, ax, ay, -r, inner);
+          const tPos = findCrossing(bx, by, ax, ay, r, !inner);
+          if (tNeg !== null && tPos !== null && Math.abs(tPos - tNeg - 2 * r) <= 0.6) {
+            sum += 0.5 * (tNeg + tPos);
+            cnt++;
+          }
+        }
+      }
+      return cnt > 0 ? sum / cnt : 0;
+    };
+
+    const du = measureAxisShift(ux, uy, vx, vy);
+    const dv = measureAxisShift(vx, vy, ux, uy);
+    if (Math.hypot(du, dv) > 1.2) break;
+    cx += du * ux + dv * vx;
+    cy += du * uy + dv * vy;
+  }
+
+  return { x: cx, y: cy };
+}
+
+/**
  * Refine (TL, TR, BL) finder centers on the full-resolution RGBA frame using a
  * rotated 7x7 monochrome finder template (coarse -> 0.25px subpixel search).
  */
@@ -281,6 +386,29 @@ export function refineFinderTripleOnRgba(
         0.5 * (ringLight - 0.5 * (coreDark + outerDark))
       );
     };
+
+    const sampleRaw = (px: number, py: number): number =>
+      sampleRgbaChannelBilinear(rgba, width, height, px, py, useGreen);
+    const symCenter = refineSymmetricEdgeCenter(
+      sampleRaw,
+      f.x,
+      f.y,
+      ux,
+      uy,
+      vx,
+      vy,
+      mod,
+      2.0,
+      [1.5, 2.5],
+      [-0.5, 0, 0.5],
+    );
+    if (symCenter) {
+      const symShift = Math.hypot(symCenter.x - f.x, symCenter.y - f.y);
+      const symC = evalFinder(symCenter.x, symCenter.y);
+      if (Number.isFinite(symC) && symC >= 12.0 && symShift <= mod * 0.9) {
+        return { ...f, x: symCenter.x, y: symCenter.y, contrast: symC };
+      }
+    }
 
     const initContrast = evalFinder(f.x, f.y);
     const rad = Math.max(1.5, Math.min(4.0, mod * 0.9));
@@ -499,14 +627,16 @@ function refineAlignmentAnchor(
 
   for (let py = yMin; py <= yMax; py += coarseStep) {
     for (let px = xMin; px <= xMax; px += coarseStep) {
-      const c = evalTemplate(px + 0.5, py + 0.5);
+      const cx = px + 0.5;
+      const cy = py + 0.5;
+      const c = evalTemplate(cx, cy);
       if (c === -Infinity) continue;
-      const distPen = (Math.hypot(px - est.x, py - est.y) / (avgMod + 1e-6)) * 1.5;
+      const distPen = (Math.hypot(cx - est.x, cy - est.y) / (avgMod + 1e-6)) * 1.5;
       const score = c - distPen;
       if (score > bestScore) {
         bestScore = score;
-        bestX = px + 0.5;
-        bestY = py + 0.5;
+        bestX = cx;
+        bestY = cy;
       }
     }
   }
@@ -515,23 +645,65 @@ function refineAlignmentAnchor(
 
   const fineStep = avgMod < 3.0 ? 0.25 : 0.5;
   const fineRad =
-    avgMod < 3.0 ? Math.min(Math.max(1.5, coarseStep + 0.5), 1.5) : Math.max(2, coarseStep + 1);
+    avgMod < 3.0
+      ? Math.min(Math.max(1.5, coarseStep + 0.5), 1.5)
+      : Math.max(2, Math.ceil(avgMod * 0.65));
   let fineBest = -Infinity;
-  let fineX = bestX;
-  let fineY = bestY;
+  const fineSamples: { x: number; y: number; c: number }[] = [];
   for (let dy = -fineRad; dy <= fineRad + 1e-6; dy += fineStep) {
     for (let dx = -fineRad; dx <= fineRad + 1e-6; dx += fineStep) {
-      const c = evalTemplate(bestX + dx, bestY + dy);
-      if (c > fineBest) {
-        fineBest = c;
-        fineX = bestX + dx;
-        fineY = bestY + dy;
+      const cx = bestX + dx;
+      const cy = bestY + dy;
+      const c = evalTemplate(cx, cy);
+      if (c > -Infinity) {
+        fineSamples.push({ x: cx, y: cy, c });
+        if (c > fineBest) {
+          fineBest = c;
+        }
       }
     }
   }
 
   if (fineBest < minContrast) return null;
-  return { point: { x: fineX, y: fineY }, contrast: fineBest };
+  const thresh = fineBest - 0.25;
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  for (let i = 0; i < fineSamples.length; i++) {
+    const s = fineSamples[i];
+    if (s.c >= thresh) {
+      sumX += s.x;
+      sumY += s.y;
+      count++;
+    }
+  }
+  const fineX0 = count > 0 ? sumX / count : bestX;
+  const fineY0 = count > 0 ? sumY / count : bestY;
+  const unitLen = Math.hypot(ux, uy);
+  const sampleLuma = (px: number, py: number): number => {
+    if (px < 0 || px >= width - 1 || py < 0 || py >= height - 1) return -Infinity;
+    return sampleLumaBilinear(luma, width, height, px, py);
+  };
+  const symAlign = refineSymmetricEdgeCenter(
+    sampleLuma,
+    fineX0,
+    fineY0,
+    ux,
+    uy,
+    vx,
+    vy,
+    unitLen,
+    1.0,
+    [0.5, 1.5],
+    [-0.25, 0, 0.25],
+  );
+  if (symAlign && Math.hypot(symAlign.x - fineX0, symAlign.y - fineY0) <= Math.max(2.0, unitLen)) {
+    const symC = evalTemplate(symAlign.x, symAlign.y);
+    if (symC >= minContrast) {
+      return { point: symAlign, contrast: symC };
+    }
+  }
+  return { point: { x: fineX0, y: fineY0 }, contrast: fineBest };
 }
 
 /**

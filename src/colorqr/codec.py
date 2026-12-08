@@ -8,11 +8,11 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from colorqr.audio_codec import (
-    decode_audio_payload_with_plc,
-    encode_audio_payload,
+    decode_audio_header_rs,
     encode_pcm16_wav,
     load_wav_file,
-    select_audio_version_and_pack,
+    prepare_continuous_audio_samples,
+    reconstruct_pcm16_from_calibrated_strips,
 )
 from colorqr.calibration import classify_rgb_grid
 from colorqr.data_encoding import (
@@ -20,8 +20,10 @@ from colorqr.data_encoding import (
     select_version_and_encode_data,
 )
 from colorqr.float_calibration import (
+    apply_audio_calibration,
     binarize_grid_with_corners,
-    calibrate_rgb_grid_to_audio_levels,
+    calibrate_header_to_cmy_bits,
+    fit_audio_calibration_model,
 )
 from colorqr.format_info import (
     AUDIO_FORMAT_MASK,
@@ -29,32 +31,30 @@ from colorqr.format_info import (
     decode_format_info_channels,
     decode_version_info,
 )
-from colorqr.image_io import image_to_rgb_grid, render_png
+from colorqr.image_io import (
+    image_to_rgb_grid_and_box,
+    render_png,
+    sample_audio_strips_from_box,
+)
 from colorqr.layout import (
-    audio_data_module_coords,
+    apply_audio_format_info,
+    audio_serpentine_coords,
     build_audio_base_grid,
     build_base_grid,
     data_module_coords,
     mask_patterns,
-    pack_codewords_to_audio_levels,
     pack_codewords_to_cmy_bits,
     read_format_info_samples,
     read_version_info_samples,
-    select_best_audio_masks_and_apply,
     select_best_masks_and_apply,
-    unpack_audio_levels_to_codewords,
     unpack_cmy_bits_to_codewords,
 )
-from colorqr.rs import (
-    rs_deinterleave_and_decode,
-    rs_deinterleave_and_decode_tolerant,
-    rs_encode_and_interleave,
-)
+from colorqr.rs import rs_deinterleave_and_decode, rs_encode_and_interleave
 from colorqr.spec import (
-    AUDIO_CHANNEL_LEVELS,
+    AUDIO_DEFAULT_SUB_PX,
+    AUDIO_STRIP_SCALE,
     MIN_AUDIO_VERSION,
     data_module_count,
-    get_audio_rs_spec,
     get_rs_spec,
     grid_size,
     version_from_size,
@@ -161,50 +161,57 @@ def encode_audio_matrix(
     version: int | None = None,
     profile: AudioProfile | str = AudioProfile.BALANCED,
     target_sample_rate: int | None = None,
-    bits_per_sample: int | None = None,
-    masks: tuple[int, int, int] | None = None,
+    sub_px: int = AUDIO_DEFAULT_SUB_PX,
 ) -> ColorQRMatrix:
-    """Encode PCM/WAV audio into a 6-bit/module continuous-float Audio ColorQRMatrix."""
+    """Encode PCM/WAV audio into an unmasked 1px continuous RGB column strip ColorQRMatrix."""
     ec = ECLevel.parse(ec_level)
-    if masks is not None:
-        if len(masks) != 3 or any(not (0 <= m <= 7) for m in masks):
-            raise ValueError(f"masks must be a 3-tuple of ints in 0..7, got {masks!r}")
-
     pcm16, src_rate = _load_audio_input(audio, sample_rate)
-    payload, _, _, _ = encode_audio_payload(
-        pcm16,
-        src_rate,
-        profile=profile,
-        target_sample_rate=target_sample_rate,
-        bits_per_sample=bits_per_sample,
+
+    sel_version, hdr_rs30, s_norm, _, _, total_samples, _ = (
+        prepare_continuous_audio_samples(
+            pcm16,
+            src_rate,
+            profile=profile,
+            target_sample_rate=target_sample_rate,
+            sub_px=sub_px,
+            version=version,
+        )
     )
-    sel_version, data_cw = select_audio_version_and_pack(payload, ec, version=version)
-    spec = get_audio_rs_spec(sel_version, ec)
-    codewords = rs_encode_and_interleave(data_cw, spec)
 
-    base_cmy, base_rgb_float, func_mask = build_audio_base_grid(sel_version)
-    data_rows, data_cols = audio_data_module_coords(sel_version)
-    levels = pack_codewords_to_audio_levels(codewords, data_rows.size)
+    _, base_rgb_float, _ = build_audio_base_grid(sel_version)
+    apply_audio_format_info(base_rgb_float, ec, mask_idx=0)
+    (hdr_r, hdr_c), (strip_r, strip_c, is_down, _, _) = audio_serpentine_coords(sel_version)
 
-    n = base_cmy.shape[0]
-    base_levels = np.zeros((n, n, 3), dtype=np.uint8)
-    base_levels[data_rows, data_cols] = levels
+    hdr_cmy = pack_codewords_to_cmy_bits(hdr_rs30, hdr_r.size)
+    base_rgb_float[hdr_r, hdr_c] = (1.0 - hdr_cmy).astype(np.float64)
 
-    final_rgb_float, chosen_masks = select_best_audio_masks_and_apply(
-        base_rgb_float,
-        base_levels,
-        func_mask,
-        ec,
-        forced_masks=masks,
-    )
-    final_cmy = (final_rgb_float < 0.5).astype(np.uint8)
+    n = base_rgb_float.shape[0]
+    audio_pixels = np.repeat(base_rgb_float, sub_px, axis=0)
+
+    n_strip_mods = strip_r.size
+    row_triplets = np.full((n_strip_mods * sub_px, 3), 0.5, dtype=np.float64)
+    flat_triplets = row_triplets.reshape(-1)
+    flat_triplets[:total_samples] = np.clip(0.5 + AUDIO_STRIP_SCALE * s_norm, 0.0, 1.0)
+
+    for i in range(n_strip_mods):
+        r = int(strip_r[i])
+        c = int(strip_c[i])
+        seg = row_triplets[i * sub_px : (i + 1) * sub_px]
+        if not bool(is_down[i]):
+            seg = seg[::-1]
+        audio_pixels[r * sub_px : (r + 1) * sub_px, c] = seg
+        base_rgb_float[r, c] = np.mean(seg, axis=0)
+
+    final_cmy = (base_rgb_float < 0.5).astype(np.uint8)
     return ColorQRMatrix(
         version=sel_version,
         ec_level=ec,
-        masks=chosen_masks,
+        masks=(0, 0, 0),
         cmy=final_cmy,
         is_audio=True,
-        rgb_float=final_rgb_float.astype(np.float32),
+        rgb_float=base_rgb_float.astype(np.float32),
+        audio_pixels=audio_pixels.astype(np.float32),
+        audio_sub_px=sub_px,
     )
 
 
@@ -217,12 +224,12 @@ def encode_audio_to_png(
     version: int | None = None,
     profile: AudioProfile | str = AudioProfile.BALANCED,
     target_sample_rate: int | None = None,
-    bits_per_sample: int | None = None,
-    module_size: int = 10,
+    sub_px: int | None = None,
+    module_size: int = AUDIO_DEFAULT_SUB_PX,
     quiet_zone: int = 4,
-    masks: tuple[int, int, int] | None = None,
 ) -> Image.Image:
-    """Encode audio into a continuous-float ColorQR symbol and render/optionally save PNG."""
+    """Encode audio into a continuous 1px column strip ColorQR PNG image."""
+    eff_sub_px = sub_px if sub_px is not None else max(1, min(63, int(module_size)))
     matrix = encode_audio_matrix(
         audio,
         sample_rate=sample_rate,
@@ -230,8 +237,7 @@ def encode_audio_to_png(
         version=version,
         profile=profile,
         target_sample_rate=target_sample_rate,
-        bits_per_sample=bits_per_sample,
-        masks=masks,
+        sub_px=eff_sub_px,
     )
     img = render_png(matrix, module_size=module_size, quiet_zone=quiet_zone)
     if output_path is not None:
@@ -239,96 +245,80 @@ def encode_audio_to_png(
     return img
 
 
-def _decode_audio_levels_grid(
-    levels_grid: NDArray[np.uint8],
-    version: int,
-    ec_level: ECLevel,
-    masks: tuple[int, int, int],
-    fmt_bit_errors: int,
-) -> DecodeResult:
-    spec = get_audio_rs_spec(version, ec_level)
-    data_rows, data_cols = audio_data_module_coords(version)
-    patterns = mask_patterns(version)
+def decode_audio_matrix(matrix: ColorQRMatrix) -> DecodeResult:
+    """Stage 1 decoder: decode directly from a continuous ColorQRMatrix with audio_pixels."""
+    if not matrix.is_audio or matrix.audio_pixels is None:
+        raise DecodeError("Matrix is not a continuous Audio ColorQRMatrix")
+    arr = np.asarray(matrix.audio_pixels, dtype=np.float64)
+    n = matrix.size
+    sub_px = max(1, int(matrix.audio_sub_px))
+    if arr.shape != (n * sub_px, n, 3):
+        raise DecodeError(
+            f"Expected audio_pixels shape {(n * sub_px, n, 3)}, got {arr.shape}"
+        )
 
-    unmasked = np.empty((data_rows.size, 3), dtype=np.uint8)
-    for ch, num_levels in enumerate(AUDIO_CHANNEL_LEVELS):
-        max_lvl = num_levels - 1
-        raw_lvl = levels_grid[data_rows, data_cols, ch].astype(np.uint8)
-        mask_bits = patterns[masks[ch], data_rows, data_cols] == 1
-        unmasked[:, ch] = np.where(mask_bits, max_lvl - raw_lvl, raw_lvl)
-
-    codewords = unpack_audio_levels_to_codewords(unmasked, spec.total_codewords)
-    data_cw, valid_mask, corrected_errors, failed_blocks = (
-        rs_deinterleave_and_decode_tolerant(codewords, spec)
+    bin_cmy = np.asarray(matrix.cmy, dtype=np.uint8)
+    if matrix.version >= 7:
+        decode_version_info(read_version_info_samples(bin_cmy), expected_version=matrix.version)
+    ec_level, masks, fmt_bit_errors = decode_format_info_channels(
+        read_format_info_samples(bin_cmy), format_mask=AUDIO_FORMAT_MASK
     )
-    (
-        pcm16,
+
+    (hdr_r, hdr_c), (strip_r, strip_c, is_down, touches_enter, touches_exit) = (
+        audio_serpentine_coords(matrix.version)
+    )
+    hdr_cmy = bin_cmy[hdr_r, hdr_c]
+    hdr_cw = unpack_cmy_bits_to_codewords(hdr_cmy, 30)
+    profile, hdr_sub_px, sample_rate, total_samples, peak_pcm16, hdr_err = (
+        decode_audio_header_rs(hdr_cw)
+    )
+    if hdr_sub_px != sub_px:
+        raise DecodeError(f"Matrix audio_sub_px={sub_px} != header sub_px={hdr_sub_px}")
+
+    n_mods = strip_r.size
+    strips = np.empty((n_mods * sub_px, 3), dtype=np.float64)
+    for i in range(n_mods):
+        r = int(strip_r[i])
+        c = int(strip_c[i])
+        seg = arr[r * sub_px : (r + 1) * sub_px, c]
+        if not bool(is_down[i]):
+            seg = seg[::-1]
+        strips[i * sub_px : (i + 1) * sub_px] = seg
+
+    pcm16 = reconstruct_pcm16_from_calibrated_strips(
+        strips,
+        touches_enter,
+        touches_exit,
+        sub_px,
         sample_rate,
-        bits_per_sample,
-        profile,
-        total_frames,
-        plc_frames,
-        audio_bytes,
-    ) = decode_audio_payload_with_plc(data_cw, valid_mask)
+        total_samples,
+        peak_pcm16,
+        psf_alpha=0.0,
+        apply_highpass=False,
+    )
     wav_bytes = encode_pcm16_wav(pcm16, sample_rate)
     audio_info = AudioDecodeInfo(
         sample_rate=sample_rate,
-        bits_per_sample=bits_per_sample,
         profile=profile,
         pcm16=pcm16,
         duration_sec=float(pcm16.size) / float(sample_rate),
-        total_frames=total_frames,
-        plc_frames=plc_frames,
-        failed_rs_blocks=failed_blocks,
-        total_rs_blocks=spec.total_blocks,
-        audio_data_bytes=audio_bytes,
+        sub_px=sub_px,
+        total_samples=total_samples,
+        peak_pcm16=peak_pcm16,
+        header_corrected_errors=hdr_err,
     )
     return DecodeResult(
         data=wav_bytes,
-        version=version,
+        version=matrix.version,
         ec_level=ec_level,
         masks=masks,
         modes=(),
         compressed=False,
-        corrected_errors=corrected_errors,
+        corrected_errors=hdr_err,
         format_bit_errors=fmt_bit_errors,
         extension="wav",
         audio=audio_info,
     )
-
-
-def decode_audio_matrix(rgb_float: NDArray[np.floating]) -> DecodeResult:
-    """Decode an ideal (N, N, 3) normalized [0, 1] float Audio ColorQR matrix."""
-    arr = np.asarray(rgb_float, dtype=np.float64)
-    if arr.ndim != 3 or arr.shape[0] != arr.shape[1] or arr.shape[2] != 3:
-        raise DecodeError(f"Expected square (N, N, 3) RGB float grid, got shape {arr.shape}")
-    try:
-        version = version_from_size(arr.shape[0])
-    except ValueError as exc:
-        raise DecodeError(str(exc)) from exc
-    if version < MIN_AUDIO_VERSION:
-        raise DecodeError(
-            f"Audio ColorQR requires version >= {MIN_AUDIO_VERSION}, got V{version}"
-        )
-
-    bin_cmy = (arr < 0.5).astype(np.uint8)
-    if version >= 7:
-        v_samples = read_version_info_samples(bin_cmy)
-        decode_version_info(v_samples, expected_version=version)
-
-    fmt_samples = read_format_info_samples(bin_cmy)
-    ec_level, masks, fmt_bit_errors = decode_format_info_channels(
-        fmt_samples, format_mask=AUDIO_FORMAT_MASK
-    )
-
-    levels_grid = np.empty_like(bin_cmy, dtype=np.uint8)
-    for ch, num_levels in enumerate(AUDIO_CHANNEL_LEVELS):
-        max_lvl = num_levels - 1
-        levels_grid[:, :, ch] = np.rint(
-            np.clip(arr[:, :, ch], 0.0, 1.0) * float(max_lvl)
-        ).astype(np.uint8)
-
-    return _decode_audio_levels_grid(levels_grid, version, ec_level, masks, fmt_bit_errors)
 
 
 def decode_matrix(cmy_grid: NDArray[np.uint8] | NDArray[np.integer]) -> DecodeResult:
@@ -381,21 +371,17 @@ def decode_matrix(cmy_grid: NDArray[np.uint8] | NDArray[np.integer]) -> DecodeRe
     )
 
 
-_AUDIO_CALIBRATION_STRATEGIES: tuple[tuple[bool, bool, bool], ...] = (
-    (True, True, True),
-    (False, True, True),
-    (True, False, True),
-    (False, False, True),
-)
-
-
-def decode_audio_rgb_grid(rgb_grid: NDArray[np.floating] | NDArray[np.integer]) -> DecodeResult:
-    """Calibrate an (N, N, 3) Audio ColorQR RGB grid and decode WAV audio with PLC."""
+def decode_audio_from_grid_and_box(
+    rgb_grid: NDArray[np.floating] | NDArray[np.integer],
+    box: NDArray[np.floating] | NDArray[np.integer] | None = None,
+) -> DecodeResult:
+    """Calibrate and decode a Continuous 1px Column Audio ColorQR from (rgb_grid, box)."""
     arr = np.asarray(rgb_grid, dtype=np.float64)
     if arr.ndim != 3 or arr.shape[0] != arr.shape[1] or arr.shape[2] != 3:
         raise DecodeError(f"Expected square (N, N, 3) RGB grid, got shape {arr.shape}")
+    n = arr.shape[0]
     try:
-        version = version_from_size(arr.shape[0])
+        version = version_from_size(n)
     except ValueError as exc:
         raise DecodeError(str(exc)) from exc
     if version < MIN_AUDIO_VERSION:
@@ -408,44 +394,90 @@ def decode_audio_rgb_grid(rgb_grid: NDArray[np.floating] | NDArray[np.integer]) 
         v_samples = read_version_info_samples(bin_cmy)
         decode_version_info(v_samples, expected_version=version)
 
-    fmt_samples = read_format_info_samples(bin_cmy)
     ec_level, masks, fmt_bit_errors = decode_format_info_channels(
-        fmt_samples, format_mask=AUDIO_FORMAT_MASK
+        read_format_info_samples(bin_cmy), format_mask=AUDIO_FORMAT_MASK
     )
 
-    best_res: DecodeResult | None = None
-    best_score: tuple[int, int, int] | None = None
-    last_exc: Exception | None = None
+    (hdr_r, hdr_c), (strip_r, strip_c, is_down, touches_enter, touches_exit) = (
+        audio_serpentine_coords(version)
+    )
 
-    for deblur, use_br, use_lut in _AUDIO_CALIBRATION_STRATEGIES:
+    model = None
+    last_exc: Exception | None = None
+    decoded_hdr = None
+    for use_br in (True, False):
         try:
-            levels_grid = calibrate_rgb_grid_to_audio_levels(
-                arr,
-                deblur=deblur,
-                use_br_alignment=use_br,
-                use_pilot_lut=use_lut,
-            )
-            res = _decode_audio_levels_grid(
-                levels_grid, version, ec_level, masks, fmt_bit_errors
-            )
-            assert res.audio is not None
-            score = (
-                res.audio.failed_rs_blocks,
-                res.audio.plc_frames,
-                res.corrected_errors,
-            )
-            if score == (0, 0, 0):
-                return res
-            if best_score is None or score < best_score:
-                best_score = score
-                best_res = res
+            cand_model = fit_audio_calibration_model(arr, use_br_alignment=use_br)
+            for hdr_cmy in (
+                calibrate_header_to_cmy_bits(arr, hdr_r, hdr_c, cand_model),
+                bin_cmy[hdr_r, hdr_c],
+            ):
+                try:
+                    hdr_cw = unpack_cmy_bits_to_codewords(hdr_cmy, 30)
+                    decoded_hdr = decode_audio_header_rs(hdr_cw)
+                    model = cand_model
+                    break
+                except (DecodeError, FormatError, ReedSolomonError) as exc:
+                    last_exc = exc
+            if decoded_hdr is not None:
+                break
         except (DecodeError, FormatError, ReedSolomonError) as exc:
             last_exc = exc
 
-    if best_res is not None:
-        return best_res
-    assert last_exc is not None
-    raise last_exc
+    if decoded_hdr is None or model is None:
+        raise (last_exc if last_exc is not None else DecodeError("Failed to decode audio header"))
+
+    profile, sub_px, sample_rate, total_samples, peak_pcm16, hdr_err = decoded_hdr
+
+    if box is not None:
+        box_arr = np.asarray(box, dtype=np.float64)
+        raw_rgb, r_coords, c_coords = sample_audio_strips_from_box(
+            box_arr, n, strip_r, strip_c, is_down, sub_px
+        )
+    elif sub_px == 1:
+        raw_rgb = arr[strip_r, strip_c]
+        r_coords = strip_r.astype(np.float64)
+        c_coords = strip_c.astype(np.float64)
+    else:
+        raise DecodeError(
+            "Continuous 1px audio symbol (sub_px > 1) requires image/pixel sampling (use decode_image)"
+        )
+
+    calibrated_rows = apply_audio_calibration(raw_rgb, r_coords, c_coords, model)
+    pcm16 = reconstruct_pcm16_from_calibrated_strips(
+        calibrated_rows,
+        touches_enter,
+        touches_exit,
+        sub_px,
+        sample_rate,
+        total_samples,
+        peak_pcm16,
+        psf_alpha=model.psf_alpha,
+        apply_highpass=model.is_degraded,
+    )
+    wav_bytes = encode_pcm16_wav(pcm16, sample_rate)
+    audio_info = AudioDecodeInfo(
+        sample_rate=sample_rate,
+        profile=profile,
+        pcm16=pcm16,
+        duration_sec=float(pcm16.size) / float(sample_rate),
+        sub_px=sub_px,
+        total_samples=total_samples,
+        peak_pcm16=peak_pcm16,
+        header_corrected_errors=hdr_err,
+    )
+    return DecodeResult(
+        data=wav_bytes,
+        version=version,
+        ec_level=ec_level,
+        masks=masks,
+        modes=(),
+        compressed=False,
+        corrected_errors=hdr_err,
+        format_bit_errors=fmt_bit_errors,
+        extension="wav",
+        audio=audio_info,
+    )
 
 
 def decode_rgb_grid(
@@ -453,7 +485,7 @@ def decode_rgb_grid(
     *,
     spatial_interpolation: bool = True,
 ) -> DecodeResult:
-    """Stage 2 decoder: auto-detect standard or float-audio ColorQR and decode."""
+    """Stage 2 decoder: auto-detect standard ColorQR (or sub_px=1 audio grid) and decode."""
     arr = np.asarray(rgb_grid, dtype=np.float64)
     if arr.ndim != 3 or arr.shape[0] != arr.shape[1] or arr.shape[2] != 3:
         raise DecodeError(f"Expected square (N, N, 3) RGB grid, got shape {arr.shape}")
@@ -465,14 +497,14 @@ def decode_rgb_grid(
         is_audio = False
 
     if is_audio:
-        return decode_audio_rgb_grid(arr)
+        return decode_audio_from_grid_and_box(arr, box=None)
 
     try:
         cmy_grid = classify_rgb_grid(arr, spatial_interpolation=spatial_interpolation)
         return decode_matrix(cmy_grid)
     except (DecodeError, FormatError, ReedSolomonError) as std_exc:
         try:
-            return decode_audio_rgb_grid(arr)
+            return decode_audio_from_grid_and_box(arr, box=None)
         except (DecodeError, FormatError, ReedSolomonError):
             raise std_exc
 
@@ -482,9 +514,25 @@ def decode_image(
     *,
     spatial_interpolation: bool = True,
 ) -> DecodeResult:
-    """Stage 3 decoder: extract module grid from a clean image/PNG and decode."""
-    rgb_grid = image_to_rgb_grid(image_or_path)
-    return decode_rgb_grid(rgb_grid, spatial_interpolation=spatial_interpolation)
+    """Stage 3 decoder: extract grid + full-resolution strips from an image and decode."""
+    rgb_grid, box = image_to_rgb_grid_and_box(image_or_path)
+    bin_cmy = binarize_grid_with_corners(rgb_grid)
+    try:
+        _, _, _, is_audio = decode_format_info_auto(read_format_info_samples(bin_cmy))
+    except (DecodeError, FormatError):
+        is_audio = False
+
+    if is_audio:
+        return decode_audio_from_grid_and_box(rgb_grid, box=box)
+
+    try:
+        cmy_grid = classify_rgb_grid(rgb_grid, spatial_interpolation=spatial_interpolation)
+        return decode_matrix(cmy_grid)
+    except (DecodeError, FormatError, ReedSolomonError) as std_exc:
+        try:
+            return decode_audio_from_grid_and_box(rgb_grid, box=box)
+        except (DecodeError, FormatError, ReedSolomonError):
+            raise std_exc
 
 
 def capacity_info(version: int, ec_level: ECLevel | str) -> dict[str, int | str]:

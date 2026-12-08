@@ -113,19 +113,20 @@ export interface ColorQRMatrix {
   readonly isAudio?: boolean;
   /** Optional row-major (size * size * 3) floating-point sRGB values in [0, 1]. */
   readonly rgbFloat?: Float32Array | null;
+  /** Optional continuous strip pixel buffer of shape ((size * subPx) * size * 3) in [0, 1]. */
+  readonly audioPixels?: Float32Array | null;
+  readonly audioSubPx?: number;
 }
 
 export interface AudioDecodeInfo {
   readonly sampleRate: number;
-  readonly bitsPerSample: number;
   readonly profile: AudioProfile;
   readonly pcm16: Int16Array;
   readonly durationSec: number;
-  readonly totalFrames: number;
-  readonly plcFrames: number;
-  readonly failedRsBlocks: number;
-  readonly totalRsBlocks: number;
-  readonly audioDataBytes: number;
+  readonly subPx: number;
+  readonly totalSamples: number;
+  readonly peakPcm16: number;
+  readonly headerCorrectedErrors: number;
 }
 
 export interface DecodeResult {
@@ -143,3 +144,14 @@ export interface DecodeResult {
 }
 
 export type CompressMode = "auto" | "on" | "off";
+
+export type SubRowSampler = (
+  stripRows: Int32Array,
+  stripCols: Int32Array,
+  isDown: Uint8Array,
+  subPx: number,
+) => {
+  readonly samplesRgb: Float64Array;
+  readonly sampleRowCoords: Float64Array;
+  readonly sampleColCoords: Float64Array;
+};

@@ -1,5 +1,6 @@
 import {
   MIN_AUDIO_VERSION,
+  alignmentCenters,
   audioPilotCoords,
   versionFromSize,
 } from "./spec.ts";
@@ -17,24 +18,36 @@ const INNER_WHITE_OFFSETS: readonly (readonly [number, number])[] = (() => {
   return offsets;
 })();
 
-const PILOT_G_PURE_IDX = [0, 1, 2, 3, 7, 6, 5, 4] as const;
-const PILOT_R_GROUPS: readonly (readonly number[])[] = [
-  [0, 4, 14],
-  [8, 10, 11],
-  [9, 12],
-  [13, 15],
-];
-const PILOT_B_GROUPS: readonly (readonly number[])[] = [
-  [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13],
-  [8, 9, 14, 15],
-];
+const R_PILOT_IDX = [0, 11, 14, 12, 13] as const;
+const R_CANONICAL = [0.0, 1 / 3, 0.5, 2 / 3, 1.0] as const;
 
-type Vec3 = [number, number, number];
+const G_PILOT_IDX = [0, 1, 2, 3, 7, 6, 5, 4] as const;
+const G_CANONICAL = Array.from({ length: 8 }, (_, i) => i / 7);
 
-interface CornerWK {
-  readonly tl: readonly [Vec3, Vec3];
-  readonly tr: readonly [Vec3, Vec3];
-  readonly bl: readonly [Vec3, Vec3];
+const B_PILOT_IDX = [0, 8, 14, 9, 10] as const;
+const B_CANONICAL = [0.0, 1 / 3, 0.5, 2 / 3, 1.0] as const;
+
+export type Vec3 = readonly [number, number, number];
+
+export interface AudioCalibrationModel {
+  readonly size: number;
+  readonly version: number;
+  readonly wTl: Vec3;
+  readonly kTl: Vec3;
+  readonly wTr: Vec3;
+  readonly kTr: Vec3;
+  readonly wBl: Vec3;
+  readonly kBl: Vec3;
+  readonly wBr: Vec3;
+  readonly kBr: Vec3;
+  readonly useBrAlignment: boolean;
+  readonly invM: Float64Array;
+  readonly kOff: Vec3;
+  readonly rEmp: Float64Array;
+  readonly gEmp: Float64Array;
+  readonly bEmp: Float64Array;
+  readonly psfAlpha: number;
+  readonly isDegraded: boolean;
 }
 
 function finderWhiteBlack(
@@ -105,25 +118,29 @@ function alignmentWhiteBlack(
   ];
 }
 
-function measureCornerWhiteBlack(rgbGrid: Float64Array, n: number): CornerWK {
+function measureCornerWhiteBlack(rgbGrid: Float64Array, n: number): {
+  readonly tl: readonly [Vec3, Vec3];
+  readonly tr: readonly [Vec3, Vec3];
+  readonly bl: readonly [Vec3, Vec3];
+} {
   const tl = finderWhiteBlack(rgbGrid, n, 0, 0);
   const tr = finderWhiteBlack(rgbGrid, n, 0, n - 7);
   const bl = finderWhiteBlack(rgbGrid, n, n - 7, 0);
 
-  let minVal = Infinity;
-  let maxVal = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
   let maxDiff = 0;
   for (const [w, k] of [tl, tr, bl]) {
     for (let ch = 0; ch < 3; ch++) {
-      if (w[ch] < minVal) minVal = w[ch];
-      if (k[ch] < minVal) minVal = k[ch];
-      if (w[ch] > maxVal) maxVal = w[ch];
-      if (k[ch] > maxVal) maxVal = k[ch];
+      if (w[ch] < minV) minV = w[ch];
+      if (w[ch] > maxV) maxV = w[ch];
+      if (k[ch] < minV) minV = k[ch];
+      if (k[ch] > maxV) maxV = k[ch];
       const d = Math.abs(w[ch] - k[ch]);
       if (d > maxDiff) maxDiff = d;
     }
   }
-  if (maxVal - minVal <= 1e-6 || maxDiff <= 1e-6) {
+  if (maxV - minV <= 1e-6 || maxDiff <= 1e-6) {
     throw new DecodeError("Finder white/black patches have zero dynamic range");
   }
   return { tl, tr, bl };
@@ -131,17 +148,20 @@ function measureCornerWhiteBlack(rgbGrid: Float64Array, n: number): CornerWK {
 
 export function binarizeGridWithCorners(rgbGrid: Float64Array, n: number): Uint8Array {
   const { tl, tr, bl } = measureCornerWhiteBlack(rgbGrid, n);
-  const span = n - 7.0;
-  const out = new Uint8Array(n * n * 3);
+  const [wTl, kTl] = tl;
+  const [wTr, kTr] = tr;
+  const [wBl, kBl] = bl;
 
+  const span = n - 7;
+  const out = new Uint8Array(n * n * 3);
   for (let r = 0; r < n; r++) {
     const v = (r - 3.0) / span;
     for (let c = 0; c < n; c++) {
       const u = (c - 3.0) / span;
       const base = (r * n + c) * 3;
       for (let ch = 0; ch < 3; ch++) {
-        const w = tl[0][ch] + u * (tr[0][ch] - tl[0][ch]) + v * (bl[0][ch] - tl[0][ch]);
-        const k = tl[1][ch] + u * (tr[1][ch] - tl[1][ch]) + v * (bl[1][ch] - tl[1][ch]);
+        const w = wTl[ch] + u * (wTr[ch] - wTl[ch]) + v * (wBl[ch] - wTl[ch]);
+        const k = kTl[ch] + u * (kTr[ch] - kTl[ch]) + v * (kBl[ch] - kTl[ch]);
         out[base + ch] = rgbGrid[base + ch] < 0.5 * (w + k) ? 1 : 0;
       }
     }
@@ -149,156 +169,89 @@ export function binarizeGridWithCorners(rgbGrid: Float64Array, n: number): Uint8
   return out;
 }
 
-function normalizeWithCorners(
-  rgbGrid: Float64Array,
-  n: number,
-  useBrAlignment: boolean,
-): Float64Array {
-  const { tl, tr, bl } = measureCornerWhiteBlack(rgbGrid, n);
-  const span = n - 7.0;
+function normalizeSamplePoint(
+  rRaw: number,
+  gRaw: number,
+  bRaw: number,
+  rowFloat: number,
+  colFloat: number,
+  model: {
+    readonly size: number;
+    readonly wTl: Vec3;
+    readonly kTl: Vec3;
+    readonly wTr: Vec3;
+    readonly kTr: Vec3;
+    readonly wBl: Vec3;
+    readonly kBl: Vec3;
+    readonly wBr: Vec3;
+    readonly kBr: Vec3;
+    readonly useBrAlignment: boolean;
+  },
+): [number, number, number] {
+  const span = model.size - 7;
+  const u = (colFloat - 3.0) / span;
+  const v = (rowFloat - 3.0) / span;
+  const raw = [rRaw, gRaw, bRaw];
+  const out: [number, number, number] = [0, 0, 0];
 
-  let useBilinear = false;
-  const wBr: Vec3 = [0, 0, 0];
-  const kBr: Vec3 = [0, 0, 0];
-
-  if (useBrAlignment && n >= 25) {
-    const [wBrRaw, kBrRaw] = alignmentWhiteBlack(rgbGrid, n, n - 7, n - 7);
-    const tlSpan = Math.min(tl[0][0] - tl[1][0], tl[0][1] - tl[1][1], tl[0][2] - tl[1][2]);
-    const brSpan = Math.min(
-      wBrRaw[0] - kBrRaw[0],
-      wBrRaw[1] - kBrRaw[1],
-      wBrRaw[2] - kBrRaw[2],
-    );
-    if (tlSpan > 1.0 && brSpan > 0.35 * tlSpan) {
-      const uA = (n - 9.5) / span;
-      const scaleA = 1.0 / Math.max(0.2, uA * uA);
-      for (let ch = 0; ch < 3; ch++) {
-        const wAffA = tl[0][ch] + uA * (tr[0][ch] - tl[0][ch] + (bl[0][ch] - tl[0][ch]));
-        const kAffA = tl[1][ch] + uA * (tr[1][ch] - tl[1][ch] + (bl[1][ch] - tl[1][ch]));
-        wBr[ch] = tr[0][ch] + bl[0][ch] - tl[0][ch] + (wBrRaw[ch] - wAffA) * scaleA;
-        kBr[ch] = tr[1][ch] + bl[1][ch] - tl[1][ch] + (kBrRaw[ch] - kAffA) * scaleA;
-      }
-      useBilinear = true;
+  if (model.useBrAlignment) {
+    const uc = Math.max(0.0, Math.min(1.2, u));
+    const vc = Math.max(0.0, Math.min(1.2, v));
+    const omU = 1.0 - uc;
+    const omV = 1.0 - vc;
+    const f00 = omU * omV;
+    const f10 = uc * omV;
+    const f01 = omU * vc;
+    const f11 = uc * vc;
+    for (let ch = 0; ch < 3; ch++) {
+      const w =
+        f00 * model.wTl[ch] + f10 * model.wTr[ch] + f01 * model.wBl[ch] + f11 * model.wBr[ch];
+      const k =
+        f00 * model.kTl[ch] + f10 * model.kTr[ch] + f01 * model.kBl[ch] + f11 * model.kBr[ch];
+      const d = w - k;
+      out[ch] = (raw[ch] - k) / (Math.abs(d) > 1e-3 ? d : 1.0);
     }
-  }
-
-  const norm = new Float64Array(n * n * 3);
-  for (let r = 0; r < n; r++) {
-    const v = (r - 3.0) / span;
-    const v0 = 1.0 - v;
-    for (let c = 0; c < n; c++) {
-      const u = (c - 3.0) / span;
-      const u0 = 1.0 - u;
-      const base = (r * n + c) * 3;
-      for (let ch = 0; ch < 3; ch++) {
-        let wVal: number;
-        let kVal: number;
-        if (useBilinear) {
-          wVal =
-            u0 * v0 * tl[0][ch] +
-            u * v0 * tr[0][ch] +
-            u0 * v * bl[0][ch] +
-            u * v * wBr[ch];
-          kVal =
-            u0 * v0 * tl[1][ch] +
-            u * v0 * tr[1][ch] +
-            u0 * v * bl[1][ch] +
-            u * v * kBr[ch];
-        } else {
-          wVal = tl[0][ch] + u * (tr[0][ch] - tl[0][ch]) + v * (bl[0][ch] - tl[0][ch]);
-          kVal = tl[1][ch] + u * (tr[1][ch] - tl[1][ch]) + v * (bl[1][ch] - tl[1][ch]);
-        }
-        const diff = wVal - kVal;
-        const denom = Math.abs(diff) > 1e-3 ? diff : 1.0;
-        norm[base + ch] = (rgbGrid[base + ch] - kVal) / denom;
-      }
-    }
-  }
-  return norm;
-}
-
-function estimatePsfAlpha(norm: Float64Array, n: number): number {
-  const hi = Math.min(n - 8, 22);
-  if (hi <= 9) return 0;
-  let darkSum = 0;
-  let darkCnt = 0;
-  let lightSum = 0;
-  let lightCnt = 0;
-  for (let i = 8; i < hi; i++) {
-    const bh = (6 * n + i) * 3;
-    const bv = (i * n + 6) * 3;
-    const vh = (norm[bh] + norm[bh + 1] + norm[bh + 2]) / 3.0;
-    const vv = (norm[bv] + norm[bv + 1] + norm[bv + 2]) / 3.0;
-    if ((i & 1) === 0) {
-      darkSum += vh + vv;
-      darkCnt += 2;
-    } else {
-      lightSum += vh + vv;
-      lightCnt += 2;
-    }
-  }
-  const swing = lightSum / lightCnt - darkSum / darkCnt;
-  if (swing >= 0.94) return 0;
-  return Math.max(0.0, Math.min(0.24, (0.98 - swing) * 0.42));
-}
-
-function applyDeblur(norm: Float64Array, n: number, alpha: number): Float64Array {
-  if (alpha <= 0.02) return norm;
-  const out = new Float64Array(n * n * 3);
-  for (let r = 0; r < n; r++) {
-    const rUp = Math.max(0, r - 1);
-    const rDn = Math.min(n - 1, r + 1);
-    for (let c = 0; c < n; c++) {
-      const cLt = Math.max(0, c - 1);
-      const cRt = Math.min(n - 1, c + 1);
-      const b0 = (r * n + c) * 3;
-      const bu = (rUp * n + c) * 3;
-      const bd = (rDn * n + c) * 3;
-      const bl = (r * n + cLt) * 3;
-      const br = (r * n + cRt) * 3;
-      for (let ch = 0; ch < 3; ch++) {
-        const cur = norm[b0 + ch];
-        const m4 = 0.25 * (norm[bu + ch] + norm[bd + ch] + norm[bl + ch] + norm[br + ch]);
-        out[b0 + ch] = cur + alpha * (cur - m4);
-      }
+  } else {
+    for (let ch = 0; ch < 3; ch++) {
+      const w = model.wTl[ch] + u * (model.wTr[ch] - model.wTl[ch]) + v * (model.wBl[ch] - model.wTl[ch]);
+      const k = model.kTl[ch] + u * (model.kTr[ch] - model.kTl[ch]) + v * (model.kBl[ch] - model.kTl[ch]);
+      const d = w - k;
+      out[ch] = (raw[ch] - k) / (Math.abs(d) > 1e-3 ? d : 1.0);
     }
   }
   return out;
 }
 
-function extractAveragedPilots(
-  norm: Float64Array,
-  n: number,
-  version: number,
-): Float64Array {
-  const [tl, tr, bl] = audioPilotCoords(version);
-  const accum = new Float64Array(16 * 3);
-  for (const corner of [tl, tr, bl]) {
-    for (let idx = 0; idx < 16; idx++) {
-      const [r, c] = corner[idx];
-      const src = (r * n + c) * 3;
-      const dst = idx * 3;
-      accum[dst] += norm[src];
-      accum[dst + 1] += norm[src + 1];
-      accum[dst + 2] += norm[src + 2];
-    }
+function estimatePsfAlpha(norm: Float64Array, n: number): number {
+  const diffs: number[] = [];
+  for (let k = 8; k < n - 8; k++) {
+    const exp = (k & 1) === 0 ? 0.0 : 1.0;
+    const br = (6 * n + k) * 3;
+    const vr = (norm[br] + norm[br + 1] + norm[br + 2]) / 3.0;
+    diffs.push(exp > 0.5 ? exp - vr : vr - exp);
+    const bc = (k * n + 6) * 3;
+    const vc = (norm[bc] + norm[bc + 1] + norm[bc + 2]) / 3.0;
+    diffs.push(exp > 0.5 ? exp - vc : vc - exp);
   }
-  for (let i = 0; i < accum.length; i++) accum[i] /= 3.0;
-  return accum;
+  if (diffs.length === 0) return 0.0;
+  diffs.sort((a, b) => a - b);
+  const medAtt = Math.max(0.0, Math.min(0.38, diffs[(diffs.length / 2) | 0]));
+  return medAtt / 2.0;
 }
 
 function solveCrosstalkUnmix(pilots: Float64Array): {
   readonly invM: Float64Array;
   readonly kOff: Vec3;
+  readonly offdiag: number;
 } {
-  const identity = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  const identity: Float64Array = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
   const zeroOff: Vec3 = [0, 0, 0];
 
   const k0 = pilots[0];
   const k1 = pilots[1];
   const k2 = pilots[2];
 
-  // columns: vR (idx 13), vG (idx 4), vB (idx 14)
+  // columns: vR (idx 13), vG (idx 4), vB (idx 10)
   const a00 = pilots[13 * 3] - k0;
   const a10 = pilots[13 * 3 + 1] - k1;
   const a20 = pilots[13 * 3 + 2] - k2;
@@ -307,9 +260,9 @@ function solveCrosstalkUnmix(pilots: Float64Array): {
   const a11 = pilots[4 * 3 + 1] - k1;
   const a21 = pilots[4 * 3 + 2] - k2;
 
-  const a02 = pilots[14 * 3] - k0;
-  const a12 = pilots[14 * 3 + 1] - k1;
-  const a22 = pilots[14 * 3 + 2] - k2;
+  const a02 = pilots[10 * 3] - k0;
+  const a12 = pilots[10 * 3 + 1] - k1;
+  const a22 = pilots[10 * 3 + 2] - k2;
 
   const c00 = a11 * a22 - a12 * a21;
   const c01 = -(a10 * a22 - a12 * a20);
@@ -317,7 +270,7 @@ function solveCrosstalkUnmix(pilots: Float64Array): {
   const det = a00 * c00 + a01 * c01 + a02 * c02;
 
   if (!Number.isFinite(det) || Math.abs(det) < 0.05) {
-    return { invM: identity, kOff: zeroOff };
+    return { invM: identity, kOff: zeroOff, offdiag: 0 };
   }
 
   const c10 = -(a01 * a22 - a02 * a21);
@@ -337,20 +290,25 @@ function solveCrosstalkUnmix(pilots: Float64Array): {
   let maxEntry = 0;
   for (let i = 0; i < 9; i++) {
     const av = Math.abs(invM[i]);
-    if (!Number.isFinite(av)) return { invM: identity, kOff: zeroOff };
+    if (!Number.isFinite(av)) return { invM: identity, kOff: zeroOff, offdiag: 0 };
     if (av > maxEntry) maxEntry = av;
   }
   if (maxEntry > 8.0) {
-    return { invM: identity, kOff: zeroOff };
+    return { invM: identity, kOff: zeroOff, offdiag: 0 };
   }
 
-  return { invM, kOff: [k0, k1, k2] };
+  const offdiag = Math.max(
+    Math.abs(a00 - 1), Math.abs(a10), Math.abs(a20),
+    Math.abs(a01), Math.abs(a11 - 1), Math.abs(a21),
+    Math.abs(a02), Math.abs(a12), Math.abs(a22 - 1),
+  );
+  return { invM, kOff: [k0, k1, k2], offdiag };
 }
 
-function enforceMonotoneCentroids(vals: number[], canonical: number[]): Float64Array {
+function enforceMonotoneCentroids(vals: number[], canonical: readonly number[]): Float64Array {
   const k = canonical.length;
   const out = vals.slice();
-  if (out[k - 1] - out[0] < 0.20) {
+  if (out[k - 1] - out[0] < 0.2) {
     return Float64Array.from(canonical);
   }
   const span = out[k - 1] - out[0];
@@ -363,54 +321,30 @@ function enforceMonotoneCentroids(vals: number[], canonical: number[]): Float64A
   return Float64Array.from(out);
 }
 
-function fitPilotLuts(unmixedPilots: Float64Array): {
-  readonly rLut: Float64Array;
-  readonly gLut: Float64Array;
-  readonly bLut: Float64Array;
-} {
-  const rRaw = PILOT_R_GROUPS.map((grp) => {
-    let s = 0;
-    for (const idx of grp) s += unmixedPilots[idx * 3];
-    return s / grp.length;
-  });
-  const gRaw = PILOT_G_PURE_IDX.map((idx) => unmixedPilots[idx * 3 + 1]);
-  const bRaw = PILOT_B_GROUPS.map((grp) => {
-    let s = 0;
-    for (const idx of grp) s += unmixedPilots[idx * 3 + 2];
-    return s / grp.length;
-  });
-
-  return {
-    rLut: enforceMonotoneCentroids(rRaw, [0, 1 / 3, 2 / 3, 1]),
-    gLut: enforceMonotoneCentroids(gRaw, Array.from({ length: 8 }, (_, i) => i / 7)),
-    bLut: enforceMonotoneCentroids(bRaw, [0, 1]),
-  };
-}
-
-function nearestLutIndex(val: number, lut: Float64Array): number {
-  let bestIdx = 0;
-  let bestDist = Infinity;
-  for (let k = 0; k < lut.length; k++) {
-    const d = Math.abs(val - lut[k]);
-    if (d < bestDist) {
-      bestDist = d;
-      bestIdx = k;
+function interpPiecewise(
+  x: number,
+  xp: Float64Array,
+  fp: readonly number[],
+): number {
+  const k = xp.length;
+  if (x <= xp[0]) return fp[0];
+  if (x >= xp[k - 1]) return fp[k - 1];
+  for (let i = 1; i < k; i++) {
+    if (x <= xp[i]) {
+      const denom = xp[i] - xp[i - 1];
+      if (denom <= 1e-9) return fp[i];
+      const t = (x - xp[i - 1]) / denom;
+      return fp[i - 1] + t * (fp[i] - fp[i - 1]);
     }
   }
-  return bestIdx;
+  return fp[k - 1];
 }
 
-export interface FloatCalibrationOptions {
-  readonly deblur?: boolean;
-  readonly useBrAlignment?: boolean;
-  readonly usePilotLut?: boolean;
-}
-
-export function calibrateRgbGridToAudioLevels(
+export function fitAudioCalibrationModel(
   rgbGrid: Float64Array,
   n: number,
-  options: FloatCalibrationOptions = {},
-): Uint8Array {
+  useBrAlignment = true,
+): AudioCalibrationModel {
   if (rgbGrid.length !== n * n * 3) {
     throw new DecodeError(`Expected ${n * n * 3} RGB values, got ${rgbGrid.length}`);
   }
@@ -426,59 +360,193 @@ export function calibrateRgbGridToAudioLevels(
     );
   }
 
-  const deblur = options.deblur ?? true;
-  const useBrAlignment = options.useBrAlignment ?? true;
-  const usePilotLut = options.usePilotLut ?? true;
+  const { tl, tr, bl } = measureCornerWhiteBlack(rgbGrid, n);
+  const [wTl, kTl] = tl;
+  const [wTr, kTr] = tr;
+  const [wBl, kBl] = bl;
 
-  let norm = normalizeWithCorners(rgbGrid, n, useBrAlignment);
-  if (deblur) {
-    const alpha = estimatePsfAlpha(norm, n);
-    norm = applyDeblur(norm, n, alpha);
-  }
+  let wBr: Vec3 = [
+    wTr[0] + wBl[0] - wTl[0],
+    wTr[1] + wBl[1] - wTl[1],
+    wTr[2] + wBl[2] - wTl[2],
+  ];
+  let kBr: Vec3 = [
+    kTr[0] + kBl[0] - kTl[0],
+    kTr[1] + kBl[1] - kTl[1],
+    kTr[2] + kBl[2] - kTl[2],
+  ];
+  let brOk = false;
 
-  const nn = n * n;
-  let invM: Float64Array = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
-  let kOff: Vec3 = [0, 0, 0];
-  let rLut: Float64Array = Float64Array.from([0, 1 / 3, 2 / 3, 1]);
-  let gLut: Float64Array = Float64Array.from(Array.from({ length: 8 }, (_, i) => i / 7));
-  let bLut: Float64Array = Float64Array.from([0, 1]);
-
-  if (usePilotLut) {
-    const pilots = extractAveragedPilots(norm, n, version);
-    const solved = solveCrosstalkUnmix(pilots);
-    invM = solved.invM;
-    kOff = solved.kOff;
-
-    const unmixedPilots = new Float64Array(16 * 3);
-    for (let i = 0; i < 16; i++) {
-      const base = i * 3;
-      const dx = pilots[base] - kOff[0];
-      const dy = pilots[base + 1] - kOff[1];
-      const dz = pilots[base + 2] - kOff[2];
-      unmixedPilots[base] = invM[0] * dx + invM[1] * dy + invM[2] * dz;
-      unmixedPilots[base + 1] = invM[3] * dx + invM[4] * dy + invM[5] * dz;
-      unmixedPilots[base + 2] = invM[6] * dx + invM[7] * dy + invM[8] * dz;
+  if (useBrAlignment) {
+    const centers = alignmentCenters(version);
+    if (centers.length >= 1) {
+      const [brR, brC] = centers[centers.length - 1];
+      const [wCand, kCand] = alignmentWhiteBlack(rgbGrid, n, brR, brC);
+      const avgSpan =
+        (wTl[0] - kTl[0] + (wTl[1] - kTl[1]) + (wTl[2] - kTl[2]) +
+         (wTr[0] - kTr[0] + (wTr[1] - kTr[1]) + (wTr[2] - kTr[2])) +
+         (wBl[0] - kBl[0] + (wBl[1] - kBl[1]) + (wBl[2] - kBl[2]))) /
+        9.0;
+      const candSpan =
+        (wCand[0] - kCand[0] + (wCand[1] - kCand[1]) + (wCand[2] - kCand[2])) / 3.0;
+      if (candSpan > 0.35 * avgSpan) {
+        wBr = wCand;
+        kBr = kCand;
+        brOk = true;
+      }
     }
-    const luts = fitPilotLuts(unmixedPilots);
-    rLut = luts.rLut;
-    gLut = luts.gLut;
-    bLut = luts.bLut;
   }
 
-  const outLevels = new Uint8Array(nn * 3);
-  for (let i = 0; i < nn; i++) {
-    const base = i * 3;
-    const dx = norm[base] - kOff[0];
-    const dy = norm[base + 1] - kOff[1];
-    const dz = norm[base + 2] - kOff[2];
-    const ur = invM[0] * dx + invM[1] * dy + invM[2] * dz;
-    const ug = invM[3] * dx + invM[4] * dy + invM[5] * dz;
-    const ub = invM[6] * dx + invM[7] * dy + invM[8] * dz;
+  const baseModel = {
+    size: n,
+    wTl,
+    kTl,
+    wTr,
+    kTr,
+    wBl,
+    kBl,
+    wBr,
+    kBr,
+    useBrAlignment: brOk,
+  };
 
-    outLevels[base] = nearestLutIndex(ur, rLut);
-    outLevels[base + 1] = nearestLutIndex(ug, gLut);
-    outLevels[base + 2] = nearestLutIndex(ub, bLut);
+  const norm = new Float64Array(n * n * 3);
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      const base = (r * n + c) * 3;
+      const [nr, ng, nb] = normalizeSamplePoint(
+        rgbGrid[base],
+        rgbGrid[base + 1],
+        rgbGrid[base + 2],
+        r,
+        c,
+        baseModel,
+      );
+      norm[base] = nr;
+      norm[base + 1] = ng;
+      norm[base + 2] = nb;
+    }
   }
 
-  return outLevels;
+  const psfAlpha = estimatePsfAlpha(norm, n);
+  const [tlPts, trPts, blPts] = audioPilotCoords(version);
+  const pilots = new Float64Array(16 * 3);
+  for (const pts of [tlPts, trPts, blPts]) {
+    for (let idx = 0; idx < 16; idx++) {
+      const [r, c] = pts[idx];
+      const src = (r * n + c) * 3;
+      pilots[idx * 3] += norm[src] / 3.0;
+      pilots[idx * 3 + 1] += norm[src + 1] / 3.0;
+      pilots[idx * 3 + 2] += norm[src + 2] / 3.0;
+    }
+  }
+
+  const { invM, kOff, offdiag } = solveCrosstalkUnmix(pilots);
+  const unmixedPilots = new Float64Array(16 * 3);
+  for (let i = 0; i < 16; i++) {
+    const b = i * 3;
+    const dx = pilots[b] - kOff[0];
+    const dy = pilots[b + 1] - kOff[1];
+    const dz = pilots[b + 2] - kOff[2];
+    unmixedPilots[b] = invM[0] * dx + invM[1] * dy + invM[2] * dz;
+    unmixedPilots[b + 1] = invM[3] * dx + invM[4] * dy + invM[5] * dz;
+    unmixedPilots[b + 2] = invM[6] * dx + invM[7] * dy + invM[8] * dz;
+  }
+
+  const rEmp = enforceMonotoneCentroids(
+    R_PILOT_IDX.map((idx) => unmixedPilots[idx * 3]),
+    R_CANONICAL,
+  );
+  const gEmp = enforceMonotoneCentroids(
+    G_PILOT_IDX.map((idx) => unmixedPilots[idx * 3 + 1]),
+    G_CANONICAL,
+  );
+  const bEmp = enforceMonotoneCentroids(
+    B_PILOT_IDX.map((idx) => unmixedPilots[idx * 3 + 2]),
+    B_CANONICAL,
+  );
+
+  let cornerSpread = 0;
+  const tlMean = ((wTl[0] - kTl[0]) + (wTl[1] - kTl[1]) + (wTl[2] - kTl[2])) / 3.0;
+  for (let ch = 0; ch < 3; ch++) {
+    const minW = Math.min(wTl[ch], wTr[ch], wBl[ch], wBr[ch]);
+    const maxW = Math.max(wTl[ch], wTr[ch], wBl[ch], wBr[ch]);
+    cornerSpread = Math.max(cornerSpread, (maxW - minW) / Math.max(1e-3, tlMean));
+  }
+
+  let gammaDev = 0;
+  for (let i = 0; i < rEmp.length; i++) {
+    gammaDev = Math.max(gammaDev, Math.abs(rEmp[i] - R_CANONICAL[i]));
+  }
+  for (let i = 0; i < gEmp.length; i++) {
+    gammaDev = Math.max(gammaDev, Math.abs(gEmp[i] - G_CANONICAL[i]));
+  }
+  for (let i = 0; i < bEmp.length; i++) {
+    gammaDev = Math.max(gammaDev, Math.abs(bEmp[i] - B_CANONICAL[i]));
+  }
+
+  const isDegraded =
+    psfAlpha > 0.015 || cornerSpread > 0.03 || offdiag > 0.03 || gammaDev > 0.03;
+
+  return {
+    ...baseModel,
+    version,
+    invM,
+    kOff,
+    rEmp,
+    gEmp,
+    bEmp,
+    psfAlpha,
+    isDegraded,
+  };
+}
+
+export function calibrateSingleSample(
+  rRaw: number,
+  gRaw: number,
+  bRaw: number,
+  rowFloat: number,
+  colFloat: number,
+  model: AudioCalibrationModel,
+): [number, number, number] {
+  const [nr, ng, nb] = normalizeSamplePoint(rRaw, gRaw, bRaw, rowFloat, colFloat, model);
+  const dx = nr - model.kOff[0];
+  const dy = ng - model.kOff[1];
+  const dz = nb - model.kOff[2];
+  const ur = model.invM[0] * dx + model.invM[1] * dy + model.invM[2] * dz;
+  const ug = model.invM[3] * dx + model.invM[4] * dy + model.invM[5] * dz;
+  const ub = model.invM[6] * dx + model.invM[7] * dy + model.invM[8] * dz;
+  return [
+    interpPiecewise(ur, model.rEmp, R_CANONICAL),
+    interpPiecewise(ug, model.gEmp, G_CANONICAL),
+    interpPiecewise(ub, model.bEmp, B_CANONICAL),
+  ];
+}
+
+export function calibrateHeaderToCmyBits(
+  rgbGrid: Float64Array,
+  headerRows: Int32Array,
+  headerCols: Int32Array,
+  model: AudioCalibrationModel,
+): Uint8Array {
+  const out = new Uint8Array(headerRows.length * 3);
+  const n = model.size;
+  for (let i = 0; i < headerRows.length; i++) {
+    const r = headerRows[i];
+    const c = headerCols[i];
+    const src = (r * n + c) * 3;
+    const [lr, lg, lb] = calibrateSingleSample(
+      rgbGrid[src],
+      rgbGrid[src + 1],
+      rgbGrid[src + 2],
+      r,
+      c,
+      model,
+    );
+    const dst = i * 3;
+    out[dst] = lr < 0.5 ? 1 : 0;
+    out[dst + 1] = lg < 0.5 ? 1 : 0;
+    out[dst + 2] = lb < 0.5 ? 1 : 0;
+  }
+  return out;
 }
