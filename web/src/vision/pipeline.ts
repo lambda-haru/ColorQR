@@ -33,9 +33,18 @@ import {
   createCleanBoxSubRowSampler,
   createHomographySubRowSampler,
   createMeshSubRowSampler,
+  measureFocusSharpnessFromHomography,
+  measureFocusSharpnessFromMesh,
+  measureStripNoiseFromCleanBox,
+  measureStripNoiseFromHomography,
+  measureStripNoiseFromMesh,
   sampleRgbGridFromHomography,
   sampleRgbGridFromMesh,
 } from "./sampler.ts";
+
+export interface ScanOptions {
+  readonly liveCamera?: boolean;
+}
 
 export interface ScanOutput {
   readonly result: DecodeResult;
@@ -122,6 +131,7 @@ async function runDetectionOnGrayFrame(
   rowStep?: number,
   biasFactor = 0.93,
   minDelta = 4,
+  options?: ScanOptions,
 ): Promise<{
   readonly output: ScanOutput | null;
   readonly hint: DetectionHint | null;
@@ -375,7 +385,26 @@ async function runDetectionOnGrayFrame(
         );
         try {
           const subSampler = createMeshSubRowSampler(rgba, width, height, cand.mesh, cand.n);
-          const result = await decodeRgbGrid(rgbGrid, cand.n, subSampler);
+          const decoded = await decodeRgbGrid(rgbGrid, cand.n, subSampler, {
+            forceLowpass: Boolean(options?.liveCamera),
+            estimateStripNoise: () =>
+              measureStripNoiseFromMesh(rgba, width, height, cand.mesh!, cand.n),
+          });
+          const result: DecodeResult = decoded.audio
+            ? {
+                ...decoded,
+                audio: {
+                  ...decoded.audio,
+                  focusScore: measureFocusSharpnessFromMesh(
+                    rgba,
+                    width,
+                    height,
+                    cand.mesh,
+                    cand.n,
+                  ),
+                },
+              }
+            : decoded;
           const quad: readonly [Point2D, Point2D, Point2D, Point2D] = [
             applyHomography(cand.quadH, 0, 0),
             applyHomography(cand.quadH, cand.n, 0),
@@ -404,7 +433,20 @@ async function runDetectionOnGrayFrame(
         );
         try {
           const subSampler = createHomographySubRowSampler(rgba, width, height, h);
-          const result = await decodeRgbGrid(rgbGrid, cand.n, subSampler);
+          const decoded = await decodeRgbGrid(rgbGrid, cand.n, subSampler, {
+            forceLowpass: Boolean(options?.liveCamera),
+            estimateStripNoise: () =>
+              measureStripNoiseFromHomography(rgba, width, height, h, cand.n),
+          });
+          const result: DecodeResult = decoded.audio
+            ? {
+                ...decoded,
+                audio: {
+                  ...decoded.audio,
+                  focusScore: measureFocusSharpnessFromHomography(rgba, width, height, h, cand.n),
+                },
+              }
+            : decoded;
           const quad: readonly [Point2D, Point2D, Point2D, Point2D] = [
             applyHomography(h, 0, 0),
             applyHomography(h, cand.n, 0),
@@ -431,6 +473,7 @@ export async function scanRgbaFrameWithHint(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
+  options?: ScanOptions,
 ): Promise<FrameScanDetail> {
   if (width < 21 || height < 21 || rgba.length < width * height * 4) {
     return { output: null, hint: null };
@@ -443,7 +486,18 @@ export async function scanRgbaFrameWithHint(
 
   // Pass 1: Fast full-frame detection at up to 1280px (box-averaged green channel)
   const pass1Gray = downscaleRgbaForDetection(rgba, width, height, 1280, "green");
-  const pass1 = await runDetectionOnGrayFrame(rgba, width, height, pass1Gray, "green");
+  const pass1 = await runDetectionOnGrayFrame(
+    rgba,
+    width,
+    height,
+    pass1Gray,
+    "green",
+    undefined,
+    undefined,
+    0.93,
+    4,
+    options,
+  );
   if (pass1.output) return { output: pass1.output, hint: null };
   recordHint(pass1.hint);
 
@@ -474,6 +528,7 @@ export async function scanRgbaFrameWithHint(
       1,
       0.955,
       2,
+      options,
     );
     if (pass2Roi.output) return { output: pass2Roi.output, hint: null };
     recordHint(pass2Roi.hint);
@@ -492,6 +547,9 @@ export async function scanRgbaFrameWithHint(
       "green",
       20,
       hiRowStep,
+      0.93,
+      4,
+      options,
     );
     if (pass3Hi.output) return { output: pass3Hi.output, hint: null };
     recordHint(pass3Hi.hint);
@@ -507,6 +565,10 @@ export async function scanRgbaFrameWithHint(
         pass1Gray,
         "green",
         broadRad,
+        undefined,
+        0.93,
+        4,
+        options,
       );
       if (pass3Broad.output) return { output: pass3Broad.output, hint: null };
       recordHint(pass3Broad.hint);
@@ -518,6 +580,11 @@ export async function scanRgbaFrameWithHint(
       height,
       lumaGray,
       "luma",
+      undefined,
+      undefined,
+      0.93,
+      4,
+      options,
     );
     if (pass3Luma.output) return { output: pass3Luma.output, hint: null };
     recordHint(pass3Luma.hint);
@@ -550,6 +617,7 @@ export async function scanRgbaFrameWithHint(
       2,
       0.96,
       2,
+      options,
     );
     if (pass4Up.output) return { output: pass4Up.output, hint: null };
     recordHint(pass4Up.hint);
@@ -560,7 +628,11 @@ export async function scanRgbaFrameWithHint(
   if (clean) {
     try {
       const subSampler = createCleanBoxSubRowSampler(rgba, width, clean.box, clean.size);
-      const result = await decodeRgbGrid(clean.rgbGrid, clean.size, subSampler);
+      const result = await decodeRgbGrid(clean.rgbGrid, clean.size, subSampler, {
+        forceLowpass: Boolean(options?.liveCamera),
+        estimateStripNoise: () =>
+          measureStripNoiseFromCleanBox(rgba, width, clean.box, clean.size),
+      });
       return {
         output: {
           result,
@@ -581,6 +653,7 @@ export async function scanRgbaFrame(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
+  options?: ScanOptions,
 ): Promise<ScanOutput | null> {
-  return (await scanRgbaFrameWithHint(rgba, width, height)).output;
+  return (await scanRgbaFrameWithHint(rgba, width, height, options)).output;
 }

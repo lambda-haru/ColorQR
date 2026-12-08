@@ -304,9 +304,9 @@ function refineSymmetricEdgeCenter(
         const by = cy + po * pyVec;
         for (let ei = 0; ei < edgeRadii.length; ei++) {
           const r = edgeRadii[ei];
-          const inner = ei % 2 === 0; // inner edge dark->light on left, light->dark on right
-          const tNeg = findCrossing(bx, by, ax, ay, -r, inner);
-          const tPos = findCrossing(bx, by, ax, ay, r, !inner);
+          const negDarkToLight = ei % 2 === 1;
+          const tNeg = findCrossing(bx, by, ax, ay, -r, negDarkToLight);
+          const tPos = findCrossing(bx, by, ax, ay, r, !negDarkToLight);
           if (tNeg !== null && tPos !== null && Math.abs(tPos - tNeg - 2 * r) <= 0.6) {
             sum += 0.5 * (tNeg + tPos);
             cnt++;
@@ -665,7 +665,7 @@ function refineAlignmentAnchor(
   }
 
   if (fineBest < minContrast) return null;
-  const thresh = fineBest - 0.25;
+  const thresh = fineBest - Math.max(0.5, fineBest * 0.02);
   let sumX = 0;
   let sumY = 0;
   let count = 0;

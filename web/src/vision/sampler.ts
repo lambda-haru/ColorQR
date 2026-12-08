@@ -1,3 +1,4 @@
+import { MIN_AUDIO_VERSION, audioPilotCoords, versionFromSize } from "../core/spec.ts";
 import type { SubRowSampler } from "../core/types.ts";
 import {
   type AlignmentMesh,
@@ -485,4 +486,209 @@ export function createCleanBoxSubRowSampler(
     }
     return { samplesRgb, sampleRowCoords, sampleColCoords };
   };
+}
+
+function measureVerticalFocusWithMapper(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  n: number,
+  mapPoint: (col: number, row: number) => { readonly x: number; readonly y: number },
+): number {
+  const topPt = mapPoint(6.5, 8.0);
+  const botPt = mapPoint(6.5, n - 8.0);
+  const spanPxTotal = Math.hypot(botPt.x - topPt.x, botPt.y - topPt.y);
+  const modPx = spanPxTotal / Math.max(1, n - 16);
+  if (modPx < 2.5) return 1.0;
+
+  const sampleLumaAt = (col: number, row: number): number => {
+    const pt = mapPoint(col, row);
+    const [r, g, b] = bilinearRgb(rgba, width, height, pt.x - 0.5, pt.y - 0.5);
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+  };
+
+  const dsMod = Math.max(0.03, Math.min(0.08, 0.7 / modPx));
+  const halfMod = Math.min(0.28, 3.0 / modPx);
+  const stepsHalf = Math.max(1, Math.round(halfMod / dsMod));
+  const totalSamples = stepsHalf * 2 + 1;
+  const spanIdx = Math.max(1, Math.min(totalSamples - 1, Math.round(2.0 / (dsMod * modPx))));
+  const prof = new Float64Array(totalSamples);
+
+  const stride = Math.max(1, Math.floor((n - 18) / 20));
+  const scores: number[] = [];
+
+  for (let r = 8; r < n - 9; r += stride) {
+    const lPrev = sampleLumaAt(6.5, r + 0.5);
+    const lNext = sampleLumaAt(6.5, r + 1.5);
+    const fullC = Math.abs(lNext - lPrev);
+    if (fullC < 0.05) continue;
+
+    const yEdge = r + 1.0;
+    for (let k = -stepsHalf; k <= stepsHalf; k++) {
+      prof[k + stepsHalf] = sampleLumaAt(6.5, yEdge + k * dsMod);
+    }
+    let maxJump = 0;
+    for (let i = 0; i + spanIdx < totalSamples; i++) {
+      const jump = Math.abs(prof[i + spanIdx] - prof[i]);
+      if (jump > maxJump) maxJump = jump;
+    }
+    scores.push(Math.min(1.0, maxJump / fullC));
+  }
+
+  if (scores.length === 0) return 1.0;
+  scores.sort((a, b) => a - b);
+  return scores[scores.length >> 1];
+}
+
+export function measureFocusSharpnessFromHomography(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  h: HomographyMatrix,
+  n: number,
+): number {
+  return measureVerticalFocusWithMapper(rgba, width, height, n, (col, row) =>
+    applyHomography(h, col, row),
+  );
+}
+
+export function measureFocusSharpnessFromMesh(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  mesh: AlignmentMesh,
+  n: number,
+): number {
+  const { cellIdxForCoord, stride } = buildMeshCellIndex(mesh, n);
+  return measureVerticalFocusWithMapper(rgba, width, height, n, (col, row) => {
+    const ri = Math.max(0, Math.min(n - 1, Math.floor(row)));
+    const ci = Math.max(0, Math.min(n - 1, Math.floor(col)));
+    const h = mesh.cellH[cellIdxForCoord[ri] * stride + cellIdxForCoord[ci]];
+    return applyHomography(h, col, row);
+  });
+}
+
+function buildMeshCellIndex(
+  mesh: AlignmentMesh,
+  n: number,
+): { readonly cellIdxForCoord: Int32Array; readonly stride: number } {
+  const maxCell = mesh.k - 2;
+  const cellIdxForCoord = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    let ci = 0;
+    for (let c = 1; c <= maxCell; c++) {
+      if (i >= mesh.coords[c]) ci = c;
+    }
+    cellIdxForCoord[i] = ci;
+  }
+  return { cellIdxForCoord, stride: mesh.k - 1 };
+}
+
+function measureStripNoiseWithMapper(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  n: number,
+  mapPoint: (col: number, row: number) => { readonly x: number; readonly y: number },
+): number {
+  let version = 0;
+  try {
+    version = versionFromSize(n);
+  } catch {
+    return 0;
+  }
+  if (version < MIN_AUDIO_VERSION) return 0;
+
+  const topPt = mapPoint(3.5, 0.0);
+  const botPt = mapPoint(3.5, n);
+  const modPx = Math.hypot(botPt.x - topPt.x, botPt.y - topPt.y) / n;
+  if (modPx < 4.0) return 0;
+
+  const wPt = mapPoint(3.5, 1.5);
+  const kPt = mapPoint(3.5, 3.5);
+  const wRgb = bilinearRgb(rgba, width, height, wPt.x - 0.5, wPt.y - 0.5);
+  const kRgb = bilinearRgb(rgba, width, height, kPt.x - 0.5, kPt.y - 0.5);
+  const span = Math.max(
+    32.0,
+    ((wRgb[0] - kRgb[0]) + (wRgb[1] - kRgb[1]) + (wRgb[2] - kRgb[2])) / 3.0,
+  );
+
+  const [tlPts] = audioPilotCoords(version);
+  const stepsY = Math.max(3, Math.floor(0.56 * modPx));
+  let diffSqSum = 0;
+  let diffCount = 0;
+
+  for (let pIdx = 1; pIdx < 8; pIdx++) {
+    const [r, c] = tlPts[pIdx];
+    const rowMeans = new Float64Array(stepsY * 3);
+    for (let s = 0; s < stepsY; s++) {
+      const rf = r + 0.22 + (0.56 * (s + 0.5)) / stepsY;
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      for (let hx = 0; hx < HORIZ_STRIP_OFFSETS.length; hx++) {
+        const pt = mapPoint(c + HORIZ_STRIP_OFFSETS[hx], rf);
+        const [pr, pg, pb] = bilinearRgb(rgba, width, height, pt.x - 0.5, pt.y - 0.5);
+        sr += pr;
+        sg += pg;
+        sb += pb;
+      }
+      const invH = 1.0 / (HORIZ_STRIP_OFFSETS.length * span);
+      rowMeans[s * 3] = sr * invH;
+      rowMeans[s * 3 + 1] = sg * invH;
+      rowMeans[s * 3 + 2] = sb * invH;
+    }
+    for (let s = 1; s < stepsY; s++) {
+      for (let ch = 0; ch < 3; ch++) {
+        const d = rowMeans[s * 3 + ch] - rowMeans[(s - 1) * 3 + ch];
+        diffSqSum += d * d;
+        diffCount++;
+      }
+    }
+  }
+  return diffCount > 0 ? Math.sqrt(diffSqSum / diffCount) / Math.SQRT2 : 0;
+}
+
+export function measureStripNoiseFromHomography(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  h: HomographyMatrix,
+  n: number,
+): number {
+  return measureStripNoiseWithMapper(rgba, width, height, n, (col, row) =>
+    applyHomography(h, col, row),
+  );
+}
+
+export function measureStripNoiseFromMesh(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  mesh: AlignmentMesh,
+  n: number,
+): number {
+  const { cellIdxForCoord, stride } = buildMeshCellIndex(mesh, n);
+  return measureStripNoiseWithMapper(rgba, width, height, n, (col, row) => {
+    const ri = Math.max(0, Math.min(n - 1, Math.floor(row)));
+    const ci = Math.max(0, Math.min(n - 1, Math.floor(col)));
+    const h = mesh.cellH[cellIdxForCoord[ri] * stride + cellIdxForCoord[ci]];
+    return applyHomography(h, col, row);
+  });
+}
+
+export function measureStripNoiseFromCleanBox(
+  rgba: Uint8ClampedArray,
+  width: number,
+  box: CleanBoxBounds,
+  n: number,
+): number {
+  const boxH = box.r1 - box.r0 + 1;
+  const boxW = box.c1 - box.c0 + 1;
+  const cellH = boxH / n;
+  const cellW = boxW / n;
+  return measureStripNoiseWithMapper(rgba, width, box.r1 + 1, n, (col, row) => ({
+    x: box.c0 + col * cellW,
+    y: box.r0 + row * cellH,
+  }));
 }

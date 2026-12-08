@@ -413,10 +413,17 @@ export async function decodeMatrix(cmyGrid: Uint8Array, size: number): Promise<D
   };
 }
 
+export interface DecodeRgbOptions {
+  readonly forceLowpass?: boolean;
+  readonly focusScore?: number;
+  readonly estimateStripNoise?: () => number;
+}
+
 export function decodeAudioRgbGrid(
   rgbGrid: Float64Array,
   size: number,
   subRowSampler?: SubRowSampler,
+  options?: DecodeRgbOptions,
 ): DecodeResult {
   if (rgbGrid.length !== size * size * 3) {
     throw new DecodeError(`Expected ${size * size * 3} RGB values, got ${rgbGrid.length}`);
@@ -535,6 +542,9 @@ export function decodeAudioRgbGrid(
     calibrated[i * 3 + 2] = lb;
   }
 
+  const stripNoise = options?.estimateStripNoise ? options.estimateStripNoise() : 0.0;
+  const applyLowpass =
+    Boolean(options?.forceLowpass) || bestModel.isDegraded || stripNoise > 0.0022;
   const pcm16 = reconstructPcm16FromCalibratedStrips(
     calibrated,
     layout.touchesEnter,
@@ -545,6 +555,7 @@ export function decodeAudioRgbGrid(
     hdr.peakPcm16,
     bestModel.psfAlpha,
     bestModel.isDegraded,
+    applyLowpass,
   );
   const wavBytes = encodePcm16Wav(pcm16, hdr.sampleRate);
   const audioInfo: AudioDecodeInfo = {
@@ -556,6 +567,9 @@ export function decodeAudioRgbGrid(
     totalSamples: hdr.totalSamples,
     peakPcm16: hdr.peakPcm16,
     headerCorrectedErrors: hdr.correctedErrors,
+    psfAlpha: bestModel.psfAlpha,
+    focusScore: options?.focusScore ?? 1.0,
+    noiseFiltered: applyLowpass,
   };
   return {
     data: wavBytes,
@@ -723,6 +737,7 @@ export async function decodeRgbGrid(
   rgbGrid: Float64Array,
   size: number,
   subRowSampler?: SubRowSampler,
+  options?: DecodeRgbOptions,
 ): Promise<DecodeResult> {
   let version = 0;
   try {
@@ -743,7 +758,7 @@ export async function decodeRgbGrid(
   }
 
   if (detectedAudio) {
-    return decodeAudioRgbGrid(rgbGrid, size, subRowSampler);
+    return decodeAudioRgbGrid(rgbGrid, size, subRowSampler, options);
   }
 
   let lastError: unknown = null;
@@ -764,7 +779,7 @@ export async function decodeRgbGrid(
 
   if (version >= MIN_AUDIO_VERSION) {
     try {
-      return decodeAudioRgbGrid(rgbGrid, size, subRowSampler);
+      return decodeAudioRgbGrid(rgbGrid, size, subRowSampler, options);
     } catch {
       // Fall through to standard error
     }

@@ -39,6 +39,8 @@ from colorqr.format_info import (
 )
 from colorqr.image_io import (
     image_to_rgb_grid_and_box,
+    measure_box_focus_sharpness,
+    measure_box_strip_noise,
     render_png,
     sample_audio_strips_from_box,
 )
@@ -473,15 +475,20 @@ def decode_audio_from_grid_and_box(
         raw_rgb, r_coords, c_coords = sample_audio_strips_from_box(
             box_arr, n, strip_r, strip_c, is_down, sub_px
         )
+        focus_score = measure_box_focus_sharpness(box_arr, n)
+        strip_noise = measure_box_strip_noise(box_arr, n, version)
     elif sub_px == 1:
         raw_rgb = arr[strip_r, strip_c]
         r_coords = strip_r.astype(np.float64)
         c_coords = strip_c.astype(np.float64)
+        focus_score = 1.0
+        strip_noise = 0.0
     else:
         raise DecodeError(
             "Continuous 1px audio symbol (sub_px > 1) requires image/pixel sampling (use decode_image)"
         )
 
+    use_lowpass = model.is_degraded or (strip_noise > 0.0022)
     calibrated_rows = apply_audio_calibration(raw_rgb, r_coords, c_coords, model)
     pcm16 = reconstruct_pcm16_from_calibrated_strips(
         calibrated_rows,
@@ -493,6 +500,7 @@ def decode_audio_from_grid_and_box(
         peak_pcm16,
         psf_alpha=model.psf_alpha,
         apply_highpass=model.is_degraded,
+        apply_lowpass=use_lowpass,
     )
     wav_bytes = encode_pcm16_wav(pcm16, sample_rate)
     audio_info = AudioDecodeInfo(
@@ -504,6 +512,9 @@ def decode_audio_from_grid_and_box(
         total_samples=total_samples,
         peak_pcm16=peak_pcm16,
         header_corrected_errors=hdr_err,
+        psf_alpha=model.psf_alpha,
+        focus_score=focus_score,
+        noise_filtered=use_lowpass,
     )
     return DecodeResult(
         data=wav_bytes,

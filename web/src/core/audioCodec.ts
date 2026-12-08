@@ -330,6 +330,73 @@ function highpassZeroPhase(
   return bwd;
 }
 
+function runDf2tBiquad(
+  x: Float64Array,
+  b0: number,
+  b1: number,
+  b2: number,
+  a1: number,
+  a2: number,
+  reverse: boolean,
+): Float64Array {
+  const n = x.length;
+  const out = new Float64Array(n);
+  const s0 = reverse ? x[n - 1] : x[0];
+  let z1 = (1.0 - b0) * s0;
+  let z2 = (b2 - a2) * s0;
+  if (!reverse) {
+    for (let i = 0; i < n; i++) {
+      const xi = x[i];
+      const yi = b0 * xi + z1;
+      z1 = b1 * xi - a1 * yi + z2;
+      z2 = b2 * xi - a2 * yi;
+      out[i] = yi;
+    }
+  } else {
+    for (let i = n - 1; i >= 0; i--) {
+      const xi = x[i];
+      const yi = b0 * xi + z1;
+      z1 = b1 * xi - a1 * yi + z2;
+      z2 = b2 * xi - a2 * yi;
+      out[i] = yi;
+    }
+  }
+  return out;
+}
+
+export function lowpassZeroPhase(
+  x: Float64Array,
+  sampleRate: number,
+  cutoffHz: number,
+): Float64Array {
+  if (x.length < 6 || sampleRate <= 0 || cutoffHz >= 0.48 * sampleRate) {
+    return new Float64Array(x);
+  }
+  const wn = Math.min(0.45, Math.max(0.04, cutoffHz / sampleRate));
+  const omega = Math.tan(Math.PI * wn);
+  const omega2 = omega * omega;
+  const k2 = Math.SQRT2 * omega;
+  const invD = 1.0 / (1.0 + k2 + omega2);
+  const b0 = omega2 * invD;
+  const b1 = 2.0 * b0;
+  const b2 = b0;
+  const a1 = 2.0 * (omega2 - 1.0) * invD;
+  const a2 = (1.0 - k2 + omega2) * invD;
+
+  const n = x.length;
+  const pad = Math.min(n - 1, 24);
+  const padded = new Float64Array(n + 2 * pad);
+  for (let k = 0; k < pad; k++) {
+    padded[k] = 2.0 * x[0] - x[pad - k];
+    padded[pad + n + k] = 2.0 * x[n - 1] - x[n - 2 - k];
+  }
+  padded.set(x, pad);
+
+  const fwd = runDf2tBiquad(padded, b0, b1, b2, a1, a2, false);
+  const bwd = runDf2tBiquad(fwd, b0, b1, b2, a1, a2, true);
+  return bwd.subarray(pad, pad + n);
+}
+
 export function reconstructPcm16FromCalibratedStrips(
   calibratedRows: Float64Array,
   touchesEnter: Uint8Array,
@@ -340,6 +407,8 @@ export function reconstructPcm16FromCalibratedStrips(
   peakPcm16: number,
   psfAlpha = 0.0,
   applyHighpass = false,
+  applyLowpass = applyHighpass,
+  lowpassCutoffHz?: number,
 ): Int16Array {
   const nRows = (calibratedRows.length / 3) | 0;
   const nMods = (nRows / subPx) | 0;
@@ -389,6 +458,10 @@ export function reconstructPcm16FromCalibratedStrips(
   }
   if (applyHighpass) {
     waveNorm = new Float64Array(highpassZeroPhase(waveNorm, sampleRate, 55.0));
+  }
+  if (applyLowpass) {
+    const lpHz = lowpassCutoffHz ?? Math.min(2800.0, 0.31 * sampleRate);
+    waveNorm = new Float64Array(lowpassZeroPhase(waveNorm, sampleRate, lpHz));
   }
 
   const out = new Int16Array(totalSamples);

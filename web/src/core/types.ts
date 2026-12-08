@@ -134,6 +134,9 @@ export interface AudioDecodeInfo {
   readonly totalSamples: number;
   readonly peakPcm16: number;
   readonly headerCorrectedErrors: number;
+  readonly psfAlpha?: number;
+  readonly focusScore?: number;
+  readonly noiseFiltered?: boolean;
 }
 
 export interface DecodeResult {

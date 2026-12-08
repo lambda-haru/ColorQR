@@ -267,6 +267,61 @@ def _highpass_zero_phase(x: NDArray[np.float64], sample_rate: int, cutoff_hz: fl
     return bwd
 
 
+def _df2t_biquad(
+    x: NDArray[np.float64],
+    b0: float,
+    b1: float,
+    b2: float,
+    a1: float,
+    a2: float,
+) -> NDArray[np.float64]:
+    """Run Direct Form II Transposed 2nd-order IIR filter with DC steady-state init."""
+    out = np.empty_like(x)
+    s0 = float(x[0])
+    z1 = (1.0 - b0) * s0
+    z2 = (b2 - a2) * s0
+    for i in range(x.size):
+        xi = float(x[i])
+        yi = b0 * xi + z1
+        z1 = b1 * xi - a1 * yi + z2
+        z2 = b2 * xi - a2 * yi
+        out[i] = yi
+    return out
+
+
+def lowpass_zero_phase(
+    x: NDArray[np.float64],
+    sample_rate: int,
+    cutoff_hz: float,
+) -> NDArray[np.float64]:
+    """Zero-phase 4th-order Butterworth low-pass cutoff to strip high-frequency sensor/PSF noise."""
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.size < 6 or sample_rate <= 0 or cutoff_hz >= 0.48 * float(sample_rate):
+        return arr.copy()
+    wn = min(0.45, max(0.04, float(cutoff_hz) / float(sample_rate)))
+    omega = math.tan(math.pi * wn)
+    omega2 = omega * omega
+    k2 = math.sqrt(2.0) * omega
+    inv_d = 1.0 / (1.0 + k2 + omega2)
+    b0 = omega2 * inv_d
+    b1 = 2.0 * b0
+    b2 = b0
+    a1 = 2.0 * (omega2 - 1.0) * inv_d
+    a2 = (1.0 - k2 + omega2) * inv_d
+
+    pad = min(int(arr.size) - 1, 24)
+    if pad > 0:
+        left = 2.0 * arr[0] - arr[pad:0:-1]
+        right = 2.0 * arr[-1] - arr[-2 : -pad - 2 : -1]
+        padded = np.concatenate([left, arr, right])
+    else:
+        padded = arr.copy()
+
+    fwd = _df2t_biquad(padded, b0, b1, b2, a1, a2)
+    bwd = _df2t_biquad(fwd[::-1], b0, b1, b2, a1, a2)[::-1]
+    return bwd[pad : pad + arr.size].copy()
+
+
 def reconstruct_pcm16_from_calibrated_strips(
     calibrated_rows: NDArray[np.float64],
     touches_enter: NDArray[np.bool_],
@@ -278,6 +333,8 @@ def reconstruct_pcm16_from_calibrated_strips(
     *,
     psf_alpha: float = 0.0,
     apply_highpass: bool = False,
+    apply_lowpass: bool | None = None,
+    lowpass_cutoff_hz: float | None = None,
 ) -> NDArray[np.int16]:
     """Convert calibrated (M_audio * sub_px, 3) strips in [0, 1] back into PCM16 audio."""
     rows = np.asarray(calibrated_rows, dtype=np.float64).copy()
@@ -309,6 +366,14 @@ def reconstruct_pcm16_from_calibrated_strips(
     wave_norm = (flat - 0.5) / AUDIO_STRIP_SCALE
     if apply_highpass:
         wave_norm = _highpass_zero_phase(wave_norm, sample_rate, cutoff_hz=55.0)
+    use_lowpass = apply_highpass if apply_lowpass is None else apply_lowpass
+    if use_lowpass:
+        lp_hz = (
+            float(lowpass_cutoff_hz)
+            if lowpass_cutoff_hz is not None
+            else min(2800.0, 0.31 * float(sample_rate))
+        )
+        wave_norm = lowpass_zero_phase(wave_norm, sample_rate, cutoff_hz=lp_hz)
 
     pcm_f = wave_norm * float(peak_pcm16)
     return np.floor(np.clip(pcm_f, -32768.0, 32767.0) + 0.5).astype(np.int16)

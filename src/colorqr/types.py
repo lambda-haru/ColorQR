@@ -136,6 +136,9 @@ class AudioDecodeInfo:
     total_samples: int
     peak_pcm16: int
     header_corrected_errors: int
+    psf_alpha: float = 0.0
+    focus_score: float = 1.0
+    noise_filtered: bool = False
 
 
 @dataclass(frozen=True)

@@ -285,11 +285,12 @@ def fit_audio_calibration_model(
     psf_alpha = _estimate_psf_alpha(norm)
 
     tl_pts, tr_pts, bl_pts = audio_pilot_coords(version)
-    accum = np.zeros((16, 3), dtype=np.float64)
-    for pts in (tl_pts, tr_pts, bl_pts):
+    corner_pilots = np.empty((3, 16, 3), dtype=np.float64)
+    for ci, pts in enumerate((tl_pts, tr_pts, bl_pts)):
         for idx, (r, c) in enumerate(pts):
-            accum[idx] += norm[r, c]
-    pilots = accum / 3.0
+            corner_pilots[ci, idx] = norm[r, c]
+    pilots = np.mean(corner_pilots, axis=0)
+    pilot_noise_rms = float(np.sqrt(np.mean((corner_pilots - pilots[None, :, :]) ** 2)))
 
     inv_m, k_off, offdiag = _solve_crosstalk_unmix(pilots)
     unmixed_pilots = (pilots - k_off[None, :]) @ inv_m.T
@@ -313,7 +314,13 @@ def fit_audio_calibration_model(
         float(np.max(np.abs(g_emp - np.array(_G_CANONICAL)))),
         float(np.max(np.abs(b_emp - np.array(_B_CANONICAL)))),
     )
-    is_degraded = (psf_alpha > 0.015) or (corner_spread > 0.03) or (offdiag > 0.03) or (gamma_dev > 0.03)
+    is_degraded = (
+        (psf_alpha > 0.015)
+        or (corner_spread > 0.03)
+        or (offdiag > 0.03)
+        or (gamma_dev > 0.03)
+        or (pilot_noise_rms > 0.008)
+    )
 
     return AudioCalibrationModel(
         size=n,

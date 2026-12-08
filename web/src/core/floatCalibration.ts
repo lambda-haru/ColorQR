@@ -440,6 +440,18 @@ export function fitAudioCalibrationModel(
       pilots[idx * 3 + 2] += norm[src + 2] / 3.0;
     }
   }
+  let pilotSqSum = 0;
+  for (const pts of [tlPts, trPts, blPts]) {
+    for (let idx = 0; idx < 16; idx++) {
+      const [r, c] = pts[idx];
+      const src = (r * n + c) * 3;
+      for (let ch = 0; ch < 3; ch++) {
+        const d = norm[src + ch] - pilots[idx * 3 + ch];
+        pilotSqSum += d * d;
+      }
+    }
+  }
+  const pilotNoiseRms = Math.sqrt(pilotSqSum / (48 * 3));
 
   const { invM, kOff, offdiag } = solveCrosstalkUnmix(pilots);
   const unmixedPilots = new Float64Array(16 * 3);
@@ -486,7 +498,11 @@ export function fitAudioCalibrationModel(
   }
 
   const isDegraded =
-    psfAlpha > 0.015 || cornerSpread > 0.03 || offdiag > 0.03 || gammaDev > 0.03;
+    psfAlpha > 0.015 ||
+    cornerSpread > 0.03 ||
+    offdiag > 0.03 ||
+    gammaDev > 0.03 ||
+    pilotNoiseRms > 0.008;
 
   return {
     ...baseModel,

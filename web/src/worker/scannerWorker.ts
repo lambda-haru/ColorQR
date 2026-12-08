@@ -9,6 +9,7 @@ export interface WorkerScanRequest {
   readonly width: number;
   readonly height: number;
   readonly buffer: ArrayBuffer;
+  readonly liveCamera?: boolean;
 }
 
 export interface WorkerScanResponse {
@@ -20,10 +21,12 @@ export interface WorkerScanResponse {
 }
 
 self.addEventListener("message", async (ev: MessageEvent<WorkerScanRequest>) => {
-  const { id, width, height, buffer } = ev.data;
+  const { id, width, height, buffer, liveCamera } = ev.data;
   try {
     const rgba = new Uint8ClampedArray(buffer);
-    const detail = await scanRgbaFrameWithHint(rgba, width, height);
+    const detail = await scanRgbaFrameWithHint(rgba, width, height, {
+      liveCamera: Boolean(liveCamera),
+    });
     const msg: WorkerScanResponse = {
       id,
       found: detail.output !== null,

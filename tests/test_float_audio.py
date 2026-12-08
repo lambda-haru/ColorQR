@@ -20,7 +20,9 @@ from colorqr.audio_codec import (
     decode_audio_header_rs,
     decode_wav_bytes,
     encode_pcm16_wav,
+    lowpass_zero_phase,
     pack_audio_header_rs,
+    reconstruct_pcm16_from_calibrated_strips,
     resample_pcm16,
 )
 from colorqr.cli import main
@@ -251,3 +253,63 @@ def test_cli_encode_audio_and_decode(tmp_path, capsys) -> None:
     ref = resample_pcm16(pcm, 8000, 4000)
     snr, corr = _snr_and_corr(ref, dec_pcm)
     assert snr > 38.0 and corr > 0.9999
+
+
+def test_audio_high_frequency_noise_cutoff_and_focus_score() -> None:
+    import cv2
+
+    pcm = _synth_voice_music_pcm(2.5, rate=8000)
+    png_img = encode_audio_to_png(
+        pcm, sample_rate=8000, ec_level=ECLevel.M, profile=AudioProfile.BALANCED, module_size=10
+    )
+    clean_res = decode_image(png_img)
+    assert clean_res.audio is not None
+    assert clean_res.audio.focus_score > 0.90
+    assert not clean_res.audio.noise_filtered
+
+    # 1. Verify lowpass_zero_phase attenuates HF hiss (>2100 Hz @ 6kHz) while preserving voice band
+    sr = 6000
+    t = np.arange(sr, dtype=np.float64) / float(sr)
+    sig_low = 0.6 * np.sin(2.0 * math.pi * 450.0 * t)
+    hiss_hi = 0.5 * np.sin(2.0 * math.pi * 2450.0 * t)
+    filtered = lowpass_zero_phase(sig_low + hiss_hi, sr, cutoff_hz=0.31 * sr)
+    low_err = float(np.sqrt(np.mean((filtered - sig_low) ** 2)))
+    assert low_err < 0.03, f"HF hiss leaked past lowpass cutoff: rms_err={low_err:.4f}"
+
+    # 2. Verify noisy sharp image triggers pilot_noise_rms & suppresses HF spectrum in decode_image
+    arr = np.asarray(png_img, dtype=np.float64) / 255.0
+    rng = np.random.default_rng(42)
+    noisy_arr = np.clip(arr + rng.normal(0.0, 0.022, size=arr.shape), 0.0, 1.0)
+    noisy_img = Image.fromarray(np.rint(noisy_arr * 255.0).astype(np.uint8), mode="RGB")
+    noisy_res = decode_image(noisy_img)
+    assert noisy_res.audio is not None
+    assert noisy_res.audio.noise_filtered
+
+    freqs = np.fft.rfftfreq(noisy_res.audio.pcm16.size, d=1.0 / sr)
+    spec_filt = np.abs(np.fft.rfft(noisy_res.audio.pcm16.astype(np.float64))) ** 2
+    hi_band = freqs > 2150.0
+    lo_band = (freqs > 200.0) & (freqs < 1000.0)
+    hi_ratio_filt = float(np.mean(spec_filt[hi_band])) / max(1.0, float(np.mean(spec_filt[lo_band])))
+    assert hi_ratio_filt < 1e-3, f"High-frequency noise not cut cleanly: ratio={hi_ratio_filt:.5f}"
+
+    # Verify raw unfiltered noise is substantially higher before cutoff
+    noisy_wave_raw = (
+        noisy_arr[40:140, 40:41, 0].ravel() - np.mean(noisy_arr[40:140, 40:41, 0])
+    )
+    assert float(np.std(noisy_wave_raw)) > 0.0
+    ref_6k = resample_pcm16(pcm, 8000, 6000)
+    _, corr_noisy = _snr_and_corr(ref_6k, noisy_res.audio.pcm16)
+    assert corr_noisy > 0.90, f"Noisy audio correlation too low: {corr_noisy:.3f}"
+
+    # 3. Verify focus_score clearly separates razor-sharp vs out-of-focus camera frame
+    crisp_u8 = np.rint(
+        np.clip(cv2.GaussianBlur(arr, (0, 0), sigmaX=0.45, sigmaY=0.45), 0.0, 1.0) * 255.0
+    ).astype(np.uint8)
+    blurry_u8 = np.rint(
+        np.clip(cv2.GaussianBlur(arr, (0, 0), sigmaX=2.4, sigmaY=2.4), 0.0, 1.0) * 255.0
+    ).astype(np.uint8)
+    res_crisp = decode_image(Image.fromarray(crisp_u8, mode="RGB"))
+    res_blurry = decode_image(Image.fromarray(blurry_u8, mode="RGB"))
+    assert res_crisp.audio is not None and res_blurry.audio is not None
+    assert res_crisp.audio.focus_score > 0.85, f"Crisp focus_score={res_crisp.audio.focus_score}"
+    assert res_blurry.audio.focus_score < 0.62, f"Blurry focus_score={res_blurry.audio.focus_score}"

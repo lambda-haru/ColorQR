@@ -6,6 +6,7 @@ import {
 } from "./core/dataEncoding.ts";
 import { AudioProfile, type CompressMode, type DecodeResult, ECLevel } from "./core/types.ts";
 import { AutoZoomController } from "./vision/autoZoom.ts";
+import { AudioFocusStabilizer } from "./vision/focusStabilizer.ts";
 import type { Point2D } from "./vision/homography.ts";
 import { scanRgbaFrameWithHint } from "./vision/pipeline.ts";
 import {
@@ -301,6 +302,7 @@ let currentZoom = 1.0;
 let zoomModeIndex = 0;
 let zoomApplying = false;
 let scanningPaused = false;
+const audioFocusStabilizer = new AudioFocusStabilizer();
 let rafId = 0;
 let workerBusy = false;
 let reqSeq = 0;
@@ -335,6 +337,7 @@ function getWorker(): Worker | null {
 
 async function runScanInWorkerOrMain(
   imageData: ImageData,
+  liveCamera = false,
 ): Promise<WorkerScanResponse> {
   const w = getWorker();
   if (!w) {
@@ -342,6 +345,7 @@ async function runScanInWorkerOrMain(
       imageData.data,
       imageData.width,
       imageData.height,
+      { liveCamera },
     );
     return {
       id: ++reqSeq,
@@ -357,6 +361,7 @@ async function runScanInWorkerOrMain(
     width: imageData.width,
     height: imageData.height,
     buffer: copy.buffer,
+    liveCamera,
   };
   return new Promise((resolve) => {
     pendingCallbacks.set(id, resolve);
@@ -566,7 +571,10 @@ function showResult(res: DecodeResult): void {
     scanAudioTime.textContent = `0:00 / ${formatAudioTime(a.durationSec)}`;
     const hdrNote =
       a.headerCorrectedErrors > 0 ? ` · ヘッダ訂正 ${a.headerCorrectedErrors}B` : "";
-    scanAudioStats.textContent = `${a.sampleRate}Hz · 1px連続帯 (幅${a.subPx}px)${hdrNote}`;
+    const focusNote =
+      a.focusScore !== undefined ? ` · 鮮明度 ${Math.round(a.focusScore * 100)}%` : "";
+    const lpNote = a.noiseFiltered ? " · 高周波カット" : "";
+    scanAudioStats.textContent = `${a.sampleRate}Hz · 1px連続帯 (幅${a.subPx}px)${focusNote}${lpNote}${hdrNote}`;
     btnSaveBin.textContent = "WAV を保存";
     resultCard.classList.remove("hidden");
     btnResume.classList.toggle("hidden", !mediaStream);
@@ -629,19 +637,36 @@ async function scanLoop(): Promise<void> {
       captureCtx.drawImage(videoEl, 0, 0, vw, vh);
       const imgData = captureCtx.getImageData(0, 0, vw, vh);
       workerBusy = true;
-      runScanInWorkerOrMain(imgData)
+      runScanInWorkerOrMain(imgData, true)
         .then((resp) => {
           workerBusy = false;
           if (!mediaStream || scanningPaused) return;
-          if (resp.found && resp.output) {
+          const now = performance.now();
+          const hasHint = resp.hint !== null && resp.hint !== undefined;
+          const decision = audioFocusStabilizer.update(
+            resp.found && resp.output ? resp.output : null,
+            hasHint,
+            now,
+          );
+          if (decision.action === "commit") {
             scanningPaused = true;
-            lastQuad = resp.output.quad;
+            lastQuad = decision.output.quad;
             lastHintQuad = null;
-            quadTimestamp = performance.now();
+            quadTimestamp = now;
             drawOverlay();
-            showResult(resp.output.result);
+            showResult(decision.output.result);
+          } else if (decision.action === "wait") {
+            lastQuad = decision.bestOutput.quad ?? lastQuad;
+            lastHintQuad = null;
+            quadTimestamp = now;
+            drawOverlay();
+            setScanStatus(
+              `音声ColorQRを検出 — ピントが合うのを待っています... (${Math.round(decision.bestScore * 100)}%)`,
+            );
           } else {
-            const now = performance.now();
+            if (decision.action === "reset") {
+              setScanStatus("ColorQRコードを枠内に映してください");
+            }
             if (resp.hint) {
               lastHintQuad = resp.hint.quad;
               hintTimestamp = now;
@@ -685,6 +710,7 @@ async function startCamera(): Promise<void> {
     placeholderEl.classList.add("hidden");
     btnCamera.textContent = "カメラ停止";
     scanningPaused = false;
+    audioFocusStabilizer.reset();
     lastQuad = null;
     lastHintQuad = null;
     resultCard.classList.add("hidden");
@@ -793,6 +819,7 @@ function stopCamera(): void {
   currentZoom = 1.0;
   zoomModeIndex = 0;
   zoomApplying = false;
+  audioFocusStabilizer.reset();
   lastQuad = null;
   lastHintQuad = null;
   btnZoom.textContent = "1x";
@@ -846,6 +873,7 @@ btnZoom.addEventListener("click", async () => {
 btnResume.addEventListener("click", () => {
   stopScanAudioPlayback();
   scanningPaused = false;
+  audioFocusStabilizer.reset();
   lastQuad = null;
   lastHintQuad = null;
   autoZoom?.reset(performance.now(), currentZoom);
@@ -908,6 +936,7 @@ scanFileInput.addEventListener("change", async () => {
   if (!file) return;
 
   setScanStatus("画像を解析中...");
+  audioFocusStabilizer.reset();
   try {
     const bitmap = await createImageBitmap(file);
     const maxDim = 2000;

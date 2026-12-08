@@ -8,7 +8,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from colorqr.spec import version_from_size
+from colorqr.spec import MIN_AUDIO_VERSION, audio_pilot_coords, version_from_size
 from colorqr.types import ColorQRMatrix, DecodeError
 
 
@@ -245,3 +245,78 @@ def sample_audio_strips_from_box(
         samples[dst0:dst1] = (1.0 - wy) * strip_c[y0] + wy * strip_c[y1]
 
     return samples, r_coords, c_coords
+
+
+def measure_box_focus_sharpness(box: NDArray[np.float64], n: int) -> float:
+    """Estimate vertical timing-edge MTF focus sharpness in [0, 1] from cropped QR box."""
+    box_h, box_w = box.shape[:2]
+    cell_h = box_h / float(n)
+    cell_w = box_w / float(n)
+    if cell_h < 2.5 or n < 21:
+        return 1.0
+
+    # Sample horizontal center of vertical timing column c = 6
+    x0 = max(0, min(box_w - 1, int(np.floor(6.25 * cell_w))))
+    x1 = max(x0 + 1, min(box_w, int(np.ceil(6.75 * cell_w))))
+    col_luma = np.mean(box[:, x0:x1, :] * np.array([0.299, 0.587, 0.114]), axis=(1, 2))
+
+    step_px = max(0.3, min(1.0, 0.7))
+    span_px = max(1.2, min(2.4, 2.0))
+    stride = max(1, (n - 18) // 20)
+    scores: list[float] = []
+
+    for r in range(8, n - 9, stride):
+        y_prev = min(box_h - 1, max(0, int(round((r + 0.5) * cell_h - 0.5))))
+        y_next = min(box_h - 1, max(0, int(round((r + 1.5) * cell_h - 0.5))))
+        full_c = abs(float(col_luma[y_next]) - float(col_luma[y_prev]))
+        if full_c < 0.05:
+            continue
+
+        y_edge = (r + 1.0) * cell_h - 0.5
+        half_w = min(0.28 * cell_h, 3.0)
+        ys = np.arange(y_edge - half_w, y_edge + half_w + 1e-6, step_px)
+        if ys.size < 3:
+            continue
+        ys_clip = np.clip(ys, 0.0, float(box_h - 1))
+        y0 = np.floor(ys_clip).astype(np.intp)
+        y1 = np.minimum(box_h - 1, y0 + 1)
+        wy = ys_clip - y0
+        prof = (1.0 - wy) * col_luma[y0] + wy * col_luma[y1]
+
+        span_idx = max(1, min(prof.size - 1, int(round(span_px / step_px))))
+        max_jump = float(np.max(np.abs(prof[span_idx:] - prof[:-span_idx])))
+        scores.append(min(1.0, max_jump / full_c))
+
+    if not scores:
+        return 1.0
+    return float(np.median(scores))
+
+
+def measure_box_strip_noise(box: NDArray[np.float64], n: int, version: int) -> float:
+    """Estimate 1px vertical strip sensor noise RMS (normalized by corner contrast) on uniform pilots."""
+    box_h, box_w = box.shape[:2]
+    cell_h = box_h / float(n)
+    cell_w = box_w / float(n)
+    if cell_h < 4.0 or version < MIN_AUDIO_VERSION:
+        return 0.0
+
+    # Normalize by TL finder black-white contrast span so dim images do not mask noise
+    w_r = max(0, min(box_h - 1, int(round(1.5 * cell_h - 0.5))))
+    w_c = max(0, min(box_w - 1, int(round(3.5 * cell_w - 0.5))))
+    k_r = max(0, min(box_h - 1, int(round(3.5 * cell_h - 0.5))))
+    span = max(32.0, float(np.mean(box[w_r, w_c] - box[k_r, w_c])))
+
+    tl_pts, _, _ = audio_pilot_coords(version)
+    diffs: list[NDArray[np.float64]] = []
+    for r, c in tl_pts[1:8]:
+        y0 = max(0, int(np.ceil((r + 0.22) * cell_h)))
+        y1 = min(box_h, int(np.floor((r + 0.78) * cell_h)))
+        x0 = max(0, min(box_w - 1, int(np.floor((c + 0.25) * cell_w))))
+        x1 = max(x0 + 1, min(box_w, int(np.ceil((c + 0.75) * cell_w))))
+        if y1 - y0 >= 3 and x1 > x0:
+            rows = np.mean(box[y0:y1, x0:x1], axis=1) / span
+            diffs.append(np.diff(rows, axis=0))
+    if not diffs:
+        return 0.0
+    cat = np.concatenate(diffs, axis=0)
+    return float(np.sqrt(np.mean(cat**2)) / np.sqrt(2.0))

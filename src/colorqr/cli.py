@@ -170,7 +170,8 @@ def _cmd_decode(args: argparse.Namespace) -> int:
             audio_info = (
                 f" audio={a.profile.value} rate={a.sample_rate}hz "
                 f"duration={a.duration_sec:.2f}s sub_px={a.sub_px} "
-                f"samples={a.total_samples} peak={a.peak_pcm16}"
+                f"samples={a.total_samples} peak={a.peak_pcm16} "
+                f"focus={a.focus_score:.2f} lp={int(a.noise_filtered)}"
             )
         print(
             f"[info] version={res.version} ec={res.ec_level.value} "

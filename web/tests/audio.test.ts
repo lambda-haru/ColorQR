@@ -3,10 +3,17 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import test from "node:test";
 
-import { encodePcm16Wav, packAudioHeaderRs, resamplePcm16 } from "../src/core/audioCodec.ts";
+import {
+  encodePcm16Wav,
+  lowpassZeroPhase,
+  packAudioHeaderRs,
+  reconstructPcm16FromCalibratedStrips,
+  resamplePcm16,
+} from "../src/core/audioCodec.ts";
 import { decodeAudioFromMatrix, encodeAudioMatrix, matrixToRgba } from "../src/core/codec.ts";
 import { audioSerpentineCoords } from "../src/core/layout.ts";
 import { AudioProfile, ECLevel } from "../src/core/types.ts";
+import { AudioFocusStabilizer } from "../src/vision/focusStabilizer.ts";
 import { scanRgbaFrame } from "../src/vision/pipeline.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
@@ -341,4 +348,248 @@ test("scanRgbaFrame detects and decodes perspective-tilted, gamma-curved, blurre
 
   const corr = pearsonCorr(ref, scanRes.result.audio.pcm16);
   assert.ok(corr > 0.85, `Expected high waveform correlation after camera degradation, got ${corr}`);
+});
+
+test("lowpassZeroPhase and liveCamera scan suppress high-frequency noise on Continuous Audio", async () => {
+  // 1. Direct filter check: 450 Hz signal + 2450 Hz hiss @ 6000 Hz
+  const sr = 6000;
+  const sigLow = new Float64Array(sr);
+  const combined = new Float64Array(sr);
+  for (let i = 0; i < sr; i++) {
+    const t = i / sr;
+    const s = 0.6 * Math.sin(2 * Math.PI * 450 * t);
+    const hi = 0.5 * Math.sin(2 * Math.PI * 2450 * t);
+    sigLow[i] = s;
+    combined[i] = s + hi;
+  }
+  const cut = lowpassZeroPhase(combined, sr, 0.31 * sr);
+  let errSq = 0;
+  for (let i = 0; i < sr; i++) {
+    const d = cut[i] - sigLow[i];
+    errSq += d * d;
+  }
+  const rmsErr = Math.sqrt(errSq / sr);
+  assert.ok(rmsErr < 0.03, `Expected HF hiss attenuation, got rmsErr=${rmsErr}`);
+
+  // 2. Live camera mode forces low-pass noise cutoff even on crisp low-gamma capture with pixel noise
+  const pcm = synthTestPcm(2.8, 8000);
+  const mat = encodeAudioMatrix(pcm, 8000, {
+    ecLevel: ECLevel.M,
+    profile: AudioProfile.BALANCED,
+    subPx: 10,
+  });
+  const ref = resamplePcm16(pcm, 8000, 6000);
+  const clean = matrixToRgba(mat, 10, 4);
+
+  // Inject zero-mean sensor HF noise (deterministic pseudo-random)
+  const noisyRgba = new Uint8ClampedArray(clean.rgba);
+  let seed = 1337;
+  const rand = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296 - 0.5;
+  };
+  for (let i = 0; i < noisyRgba.length; i += 4) {
+    const n1 = rand() + rand(); // triangular [-1, 1], sigma ~ 0.41
+    const d = Math.round(n1 * 12);
+    noisyRgba[i] = Math.max(0, Math.min(255, noisyRgba[i] + d));
+    noisyRgba[i + 1] = Math.max(0, Math.min(255, noisyRgba[i + 1] + d));
+    noisyRgba[i + 2] = Math.max(0, Math.min(255, noisyRgba[i + 2] + d));
+  }
+
+  const resClean = await scanRgbaFrame(clean.rgba, clean.width, clean.height);
+  assert.ok(resClean?.result.audio);
+  assert.equal(resClean.result.audio.noiseFiltered, false);
+
+  const resAuto = await scanRgbaFrame(noisyRgba, clean.width, clean.height, { liveCamera: false });
+  const resCam = await scanRgbaFrame(noisyRgba, clean.width, clean.height, { liveCamera: true });
+  assert.ok(resAuto?.result.audio && resCam?.result.audio);
+  assert.equal(resAuto.result.audio.noiseFiltered, true);
+  assert.equal(resCam.result.audio.noiseFiltered, true);
+
+  // Measure residual HF noise error (filtered - clean vs unfiltered - clean)
+  const hfNoiseEnergy = (est: Int16Array, cleanRef: Int16Array): number => {
+    let s = 0;
+    const len = Math.min(est.length, cleanRef.length);
+    for (let i = 1; i < len - 1; i++) {
+      const e0 = est[i - 1] - cleanRef[i - 1];
+      const e1 = est[i] - cleanRef[i];
+      const e2 = est[i + 1] - cleanRef[i + 1];
+      const d2 = e2 - 2 * e1 + e0;
+      s += d2 * d2;
+    }
+    return s / Math.max(1, len - 2);
+  };
+  const layout = audioSerpentineCoords(mat.version);
+  const subPx = 10;
+  const nMods = layout.stripRows.length;
+  const cleanCal = new Float64Array(nMods * subPx * 3);
+  const noisyCal = new Float64Array(nMods * subPx * 3);
+  const audioPx = mat.audioPixels!;
+  for (let i = 0; i < nMods; i++) {
+    const r = layout.stripRows[i];
+    const c = layout.stripCols[i];
+    const down = layout.isDown[i] !== 0;
+    for (let step = 0; step < subPx; step++) {
+      const targetRow = down ? r * subPx + step : (r + 1) * subPx - 1 - step;
+      const src = (targetRow * mat.size + c) * 3;
+      const dst = (i * subPx + step) * 3;
+      for (let ch = 0; ch < 3; ch++) {
+        const v = audioPx[src + ch];
+        cleanCal[dst + ch] = v;
+        noisyCal[dst + ch] = Math.max(0, Math.min(1, v + rand() * 0.04));
+      }
+    }
+  }
+  const peak16 = resClean.result.audio.peakPcm16;
+  const pcmUnfiltered = reconstructPcm16FromCalibratedStrips(
+    noisyCal,
+    layout.touchesEnter,
+    layout.touchesExit,
+    10,
+    6000,
+    ref.length,
+    peak16,
+    0.0,
+    false,
+    false,
+  );
+  const pcmFiltered = reconstructPcm16FromCalibratedStrips(
+    noisyCal,
+    layout.touchesEnter,
+    layout.touchesExit,
+    10,
+    6000,
+    ref.length,
+    peak16,
+    0.0,
+    false,
+    true,
+  );
+  const cleanFiltered = reconstructPcm16FromCalibratedStrips(
+    cleanCal,
+    layout.touchesEnter,
+    layout.touchesExit,
+    10,
+    6000,
+    ref.length,
+    peak16,
+    0.0,
+    false,
+    true,
+  );
+  const rawHfErr = hfNoiseEnergy(pcmUnfiltered, resClean.result.audio.pcm16);
+  const cutHfErr = hfNoiseEnergy(pcmFiltered, cleanFiltered);
+  assert.ok(
+    cutHfErr < rawHfErr * 0.2,
+    `Expected >80% HF noise energy reduction, raw=${rawHfErr} cut=${cutHfErr}`,
+  );
+  const tonePower = (arr: Int16Array, hz: number): number => {
+    const w = (2 * Math.PI * hz) / 6000;
+    let cr = 0;
+    let ci = 0;
+    for (let i = 0; i < arr.length; i++) {
+      cr += arr[i] * Math.cos(w * i);
+      ci += arr[i] * Math.sin(w * i);
+    }
+    return (cr * cr + ci * ci) / arr.length;
+  };
+  assert.ok(tonePower(pcmFiltered, 2400) < tonePower(pcmUnfiltered, 2400) * 0.05);
+  const corrCam = pearsonCorr(ref, resCam.result.audio.pcm16);
+  assert.ok(corrCam > 0.90, `Expected high live-camera audio correlation, got ${corrCam}`);
+});
+
+test("vertical edge focusScore distinguishes blurry vs focused frames and AudioFocusStabilizer waits for crisp lock", async () => {
+  const pcm = synthTestPcm(2.8, 8000);
+  const mat = encodeAudioMatrix(pcm, 8000, {
+    ecLevel: ECLevel.M,
+    profile: AudioProfile.BALANCED,
+    subPx: 10,
+  });
+  const rendered = matrixToRgba(mat, 10, 4);
+
+  const blurry = generateDegradedCameraFromRgba(
+    rendered.rgba,
+    rendered.width,
+    rendered.height,
+    {
+      rotDeg: 2.0,
+      tiltX: 0.02,
+      tiltY: -0.02,
+      gamma: 1.4,
+      blurSigma: 2.35,
+      jpegQuality: 92,
+    },
+  );
+  const crisp = generateDegradedCameraFromRgba(
+    rendered.rgba,
+    rendered.width,
+    rendered.height,
+    {
+      rotDeg: 2.0,
+      tiltX: 0.02,
+      tiltY: -0.02,
+      gamma: 1.4,
+      blurSigma: 0.45,
+      jpegQuality: 92,
+    },
+  );
+
+  const outBlurry = await scanRgbaFrame(blurry.rgba, blurry.width, blurry.height, {
+    liveCamera: true,
+  });
+  const outCrisp = await scanRgbaFrame(crisp.rgba, crisp.width, crisp.height, {
+    liveCamera: true,
+  });
+  assert.ok(outBlurry?.result.audio && outCrisp?.result.audio);
+  const scoreBlur = outBlurry.result.audio.focusScore ?? 0;
+  const scoreCrisp = outCrisp.result.audio.focusScore ?? 0;
+  assert.ok(scoreCrisp > 0.82, `Expected crisp focusScore > 0.82, got ${scoreCrisp}`);
+  assert.ok(scoreBlur < 0.65, `Expected blurry focusScore < 0.65, got ${scoreBlur}`);
+
+  // Verify AudioFocusStabilizer holds during out-of-focus sweep and commits the crisp frame
+  const stabilizer = new AudioFocusStabilizer();
+  const d1 = stabilizer.update(outBlurry, false, 0);
+  assert.equal(d1.action, "wait");
+  const dMiss = stabilizer.update(null, true, 120);
+  assert.equal(dMiss.action, "wait");
+  const d2 = stabilizer.update(outCrisp, false, 240);
+  if (d2.action === "wait") {
+    const d3 = stabilizer.update(outCrisp, false, 460);
+    assert.equal(d3.action, "commit");
+    assert.equal(d3.output, outCrisp);
+  } else {
+    assert.equal(d2.action, "commit");
+    assert.equal(d2.output, outCrisp);
+  }
+
+  // Verify reset on target disappearance without stale commit
+  const sLost = new AudioFocusStabilizer({ lostResetMs: 500 });
+  assert.equal(sLost.update(outBlurry, false, 0).action, "wait");
+  assert.equal(sLost.update(null, false, 600).action, "reset");
+
+  // Verify plateau fallback commits best captured frame on fixed-focus webcams
+  const sPlateau = new AudioFocusStabilizer({
+    acceptableThreshold: 0.25,
+    steadyPlateauMs: 400,
+    maxWaitMs: 5000,
+    crispThreshold: 0.98,
+    instantCommitThreshold: 0.99,
+  });
+  assert.equal(sPlateau.update(outBlurry, false, 0).action, "wait");
+  const dPlat = sPlateau.update(outBlurry, false, 450);
+  assert.equal(dPlat.action, "commit");
+  assert.equal(dPlat.output, outBlurry);
+
+  // Verify maxWaitMs fallback commits after hard wait cap even if below acceptableThreshold
+  const sMaxWait = new AudioFocusStabilizer({
+    acceptableThreshold: 0.9,
+    crispThreshold: 0.98,
+    instantCommitThreshold: 0.99,
+    maxWaitMs: 600,
+  });
+  assert.equal(sMaxWait.update(outBlurry, false, 0).action, "wait");
+  assert.equal(sMaxWait.update(outBlurry, false, 300).action, "wait");
+  const dMax = sMaxWait.update(outBlurry, false, 650);
+  assert.equal(dMax.action, "commit");
+  assert.equal(dMax.output, outBlurry);
 });
